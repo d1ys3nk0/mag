@@ -85,8 +85,13 @@ func TestCodexClient(t *testing.T) {
 				t.Fatal("Codex did not call proxy")
 			}
 			close(received)
+			var routes []string
 			for route := range received {
+				routes = append(routes, route)
 				t.Log("upstream", route)
+			}
+			if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && (len(routes) != 1 || routes[0] != "GET /responses") {
+				t.Fatalf("expected one successful WebSocket upgrade and no fallback, got %v", routes)
 			}
 		})
 	}
@@ -126,8 +131,7 @@ func serveSyntheticWebSocket(t *testing.T, w http.ResponseWriter, r *http.Reques
 			return
 		}
 		size = uint64(binary.BigEndian.Uint16(data))
-	}
-	if size == 127 {
+	} else if size == 127 {
 		data := make([]byte, 8)
 		if _, err := io.ReadFull(rw, data); err != nil {
 			t.Error(err)
