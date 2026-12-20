@@ -2,10 +2,15 @@
 package credential
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +28,7 @@ func New(root, name string) *Store {
 
 func (s *Store) marker() string { return filepath.Join(s.dir, s.name+".backend") }
 func (s *Store) secret() string { return filepath.Join(s.dir, s.name+".json") }
+
 func (s *Store) backend() (string, error) {
 	b, err := os.ReadFile(s.marker())
 	if err != nil {
@@ -35,6 +41,7 @@ func (s *Store) backend() (string, error) {
 		return "", errors.New("invalid credential backend")
 	}
 }
+
 func (s *Store) Exists() (bool, error) {
 	_, err := s.backend()
 	if errors.Is(err, os.ErrNotExist) {
@@ -43,22 +50,64 @@ func (s *Store) Exists() (bool, error) {
 	return err == nil, err
 }
 
-func (s *Store) Load() ([]byte, error) {
-	backend, err := s.backend()
-	if err != nil {
-		return nil, err
-	}
-	if backend == "file" {
-		return os.ReadFile(s.secret())
-	}
+// Keyring stores only a 32-byte encryption key. The encrypted credential is
+// atomically replaced on disk so large Codex tokens fit macOS Keychain limits.
+
+func (s *Store) loadKey() ([]byte, error) {
 	value, err := keyring.Get("stp", s.key)
 	if errors.Is(err, keyring.ErrNotFound) {
 		return nil, os.ErrNotExist
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load credentials from system keyring: %w", err)
+		return nil, fmt.Errorf("load credentials key from system keyring: %w", err)
 	}
-	return []byte(value), nil
+	key, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("invalid credentials key in system keyring")
+	}
+	return key, nil
+}
+
+func (s *Store) Load() ([]byte, error) {
+	backend, err := s.backend()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(s.secret())
+	if err != nil {
+		return nil, err
+	}
+	if backend == "file" {
+		return data, nil
+	}
+	key, err := s.loadKey()
+	if err != nil {
+		return nil, err
+	}
+	aead, err := makeAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < aead.NonceSize() {
+		return nil, errors.New("invalid encrypted credentials")
+	}
+	plain, err := aead.Open(nil, data[:aead.NonceSize()], data[aead.NonceSize():], nil)
+	if err != nil {
+		return nil, errors.New("cannot decrypt stored credentials")
+	}
+	return plain, nil
+}
+
+func makeAEAD(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func headlessLinux() bool {
+	return runtime.GOOS == "linux" && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == ""
 }
 
 func (s *Store) Save(data []byte) error {
@@ -81,25 +130,64 @@ func (s *Store) Save(data []byte) error {
 		}
 	}
 	if backend == "keyring" {
-		err = keyring.Set("stp", s.key, string(data))
-		if err != nil && fresh && runtime.GOOS == "linux" && os.Getenv("STP_CREDENTIAL_STORE") == "" {
-			backend = "file"
-		} else if err != nil {
-			return fmt.Errorf("save credentials to system keyring: %w", err)
+		var key []byte
+		if fresh {
+			key = make([]byte, 32)
+			if _, err := io.ReadFull(rand.Reader, key); err != nil {
+				return err
+			}
+			err = keyring.Set("stp", s.key, base64.StdEncoding.EncodeToString(key))
+			if err != nil && headlessLinux() && os.Getenv("STP_CREDENTIAL_STORE") == "" {
+				backend = "file"
+			} else if err != nil {
+				return fmt.Errorf("save credentials key to system keyring: %w", err)
+			}
+		} else {
+			key, err = s.loadKey()
+			if err != nil {
+				return err
+			}
+		}
+		if backend == "keyring" {
+			aead, err := makeAEAD(key)
+			if err != nil {
+				if fresh {
+					_ = keyring.Delete("stp", s.key)
+				}
+				return err
+			}
+			nonce := make([]byte, aead.NonceSize())
+			if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
+				if fresh {
+					_ = keyring.Delete("stp", s.key)
+				}
+				return err
+			}
+			data = aead.Seal(nonce, nonce, data, nil)
 		}
 	}
-	if backend == "file" {
-		if err := writeAtomic(s.secret(), data); err != nil {
-			return err
+	if err := writeAtomic(s.secret(), data); err != nil {
+		if fresh {
+			cleanupErr := removeRegular(s.secret())
+			if backend == "keyring" {
+				cleanupErr = errors.Join(cleanupErr, keyring.Delete("stp", s.key))
+			}
+			return errors.Join(err, cleanupErr)
 		}
+		return err
 	}
 	if fresh {
 		if err := writeAtomic(s.marker(), []byte(backend)); err != nil {
-			return err
+			cleanupErr := errors.Join(removeRegular(s.secret()), removeRegular(s.marker()))
+			if backend == "keyring" {
+				cleanupErr = errors.Join(cleanupErr, keyring.Delete("stp", s.key))
+			}
+			return errors.Join(err, cleanupErr)
 		}
 	}
 	return nil
 }
+
 func (s *Store) Delete() error {
 	backend, err := s.backend()
 	if errors.Is(err, os.ErrNotExist) {
@@ -111,21 +199,19 @@ func (s *Store) Delete() error {
 	if backend == "keyring" {
 		err = keyring.Delete("stp", s.key)
 		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-			return fmt.Errorf("delete credentials from system keyring: %w", err)
-		}
-	} else {
-		err = os.Remove(s.secret())
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return fmt.Errorf("delete credentials key from system keyring: %w", err)
 		}
 	}
-	err = os.Remove(s.marker())
-	if errors.Is(err, os.ErrNotExist) {
+	if err = os.Remove(s.secret()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err = os.Remove(s.marker()); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
 }
-func writeAtomic(path string, data []byte) (err error) {
+
+func writeAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".stp-*")
 	if err != nil {
 		return err
@@ -154,4 +240,18 @@ func writeAtomic(path string, data []byte) (err error) {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+func removeRegular(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return os.Remove(path)
 }

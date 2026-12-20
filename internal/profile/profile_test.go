@@ -115,3 +115,18 @@ func TestCredentialFilesArePrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileNamesAreCaseSensitive(t *testing.T) {
+	t.Setenv("STP_HOME", t.TempDir())
+	t.Setenv("STP_CREDENTIAL_STORE", "file")
+	m, err := profile.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add("main", "chatgpt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Read("Main"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("case mismatch: %v", err)
+	}
+}

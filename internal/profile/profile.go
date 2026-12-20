@@ -31,6 +31,7 @@ type Profile struct {
 }
 
 type metadata struct {
+	Name     string `json:"name"`
 	Provider string `json:"provider"`
 }
 
@@ -68,25 +69,30 @@ func (m *Manager) Add(name, provider string) error {
 	if provider == "" {
 		return errors.New("provider is required")
 	}
-	data, err := json.Marshal(metadata{Provider: provider})
+	data, err := json.Marshal(metadata{Name: name, Provider: provider})
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(m.path(name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.CreateTemp(filepath.Join(m.root, "profiles"), ".stp-*")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	defer f.Close()
+	if err = f.Chmod(0600); err != nil {
 		return err
 	}
 	if _, err = f.Write(data); err != nil {
-		f.Close()
-		os.Remove(m.path(name))
 		return err
 	}
 	if err = f.Sync(); err != nil {
-		f.Close()
-		os.Remove(m.path(name))
 		return err
 	}
-	return f.Close()
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Link(tmp, m.path(name))
 }
 func (m *Manager) Read(name string) (*Profile, error) {
 	if err := checkName(name); err != nil {
@@ -99,6 +105,9 @@ func (m *Manager) Read(name string) (*Profile, error) {
 	var meta metadata
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return nil, fmt.Errorf("invalid profile: %w", err)
+	}
+	if meta.Name != name {
+		return nil, os.ErrNotExist
 	}
 	if meta.Provider == "" {
 		return nil, errors.New("profile has no provider")
