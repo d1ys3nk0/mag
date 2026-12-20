@@ -32,8 +32,10 @@ var providers = map[string]func(provider.Store) provider.Client{
 	"chatgpt": func(s provider.Store) provider.Client { return chatgpt.New(s) },
 }
 
+func isHelp(arg string) bool { return arg == "-h" || arg == "--help" }
+
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" || (len(args) == 2 && (args[1] == "--help" || args[1] == "-h")) {
+	if len(args) == 0 || args[0] == "help" || isHelp(args[0]) || (len(args) == 2 && isHelp(args[1])) {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
@@ -119,6 +121,12 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	busy := errors.Is(err, profile.ErrBusy)
 	if busy && cmd == "status" {
 		p, err = m.Read(name)
+	}
+	if errors.Is(err, profile.ErrBusy) {
+		return fmt.Errorf("stop the active process for %q first: %w", name, err)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("profile %q does not exist", name)
 	}
 	if err != nil {
 		return fmt.Errorf("open profile %q: %w", name, err)

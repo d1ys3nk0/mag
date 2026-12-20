@@ -52,8 +52,9 @@ func serve(ctx context.Context, client provider.Client, opts serverOptions, diag
 	server := &http.Server{
 		Handler:           proxy.New(client, opts.key),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		ErrorLog: log.New(io.Discard, "", 0),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          log.New(io.Discard, "", 0),
 	}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/v1\n", listener.Addr())
 	stopped := make(chan error, 1)
@@ -62,7 +63,9 @@ func serve(ctx context.Context, client provider.Client, opts serverOptions, diag
 	case err := <-stopped:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Allow an in-flight OAuth exchange (bounded at 45 seconds) to
+		// persist rotated credentials before releasing the profile lock.
+		shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
 			return server.Close()
