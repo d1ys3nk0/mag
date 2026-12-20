@@ -1,0 +1,29 @@
+# Contributing to STP
+
+Use Go 1.27.5 and Task v3. Run commands from the module root.
+
+```sh
+task check
+task go:install
+task snapshot
+```
+
+The check task verifies formatting, module consistency, vet, race-enabled tests, Staticcheck, known vulnerabilities and committed secrets. Snapshot builds require GoReleaser v2 and produce macOS and Linux archives for amd64 and arm64 in `dist/`. The release workflow checks a semantic version tag before publishing.
+
+## Verification
+
+Run the optional local client check with an installed Codex CLI.
+
+```sh
+STP_TEST_CODEX=1 go test -race -count=1 -run TestCodexClient -v ./internal/proxy
+```
+
+This runs the real client with temporary configuration in both authorization modes. A synthetic upstream supplies the response. The test exercises client configuration and forwarding without using a ChatGPT account. Proxy tests also exercise WebSocket upgrades, streaming, cancellation and header handling. Provider tests use synthetic sessions and local HTTP servers. Keep real credentials, request bodies and transcripts out of fixtures and logs.
+
+Before claiming live compatibility, use a dedicated authorized test profile and a disposable workspace. Record the Codex version and model. Compare a new conversation, model discovery, reasoning, a read-only tool call, continuation, cancellation, resume and compaction with direct Codex. Record transport, route, outcome and any differences. If a request is incompatible, preserve the error and investigate client configuration. Never normalize the payload to make a check pass.
+
+## Design
+
+Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Profiles coordinate ownership across processes. The credential package persists opaque session data. A provider owns sign-in, authorization, refresh, status and fixed upstream routing. Register new implementations in the CLI and test their supported routes and identity rules.
+
+Keep inference bodies out of the provider interface. The proxy handles transport and optional client authentication. Cover any new header exception with a focused test and explain why it is necessary. Use synthetic data and exercise observable behavior at the smallest useful public boundary.
