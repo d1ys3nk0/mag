@@ -234,3 +234,50 @@ func TestWebSocketUpgradeCarriesBytes(t *testing.T) {
 		t.Fatalf("got %q, %v", data, err)
 	}
 }
+
+func TestCredentialHeadersAndTrailersAreRemoved(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "" {
+			t.Error("local API key leaked")
+		}
+		if r.URL.RawQuery != "left=1;right=2" {
+			t.Errorf("query changed: %q", r.URL.RawQuery)
+		}
+		w.Header().Add("Trailer", "Set-Cookie")
+		w.Header().Add("Trailer", "X-Result")
+		_, _ = io.WriteString(w, "payload")
+		w.Header().Set("Set-Cookie", "secret=value")
+		w.Header().Set("X-Result", "ok")
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+	server := httptest.NewServer(proxy.New(source{u}, ""))
+	defer server.Close()
+	req, _ := http.NewRequest("POST", server.URL+"/v1/responses?left=1;right=2", nil)
+	req.Header.Set("X-Api-Key", "secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != 200 || res.Trailer.Get("Set-Cookie") != "" || res.Trailer.Get("X-Result") != "ok" {
+		t.Fatalf("status %d trailers %v", res.StatusCode, res.Trailer)
+	}
+}
+
+func TestRejectsNonWebsocketAndWrongRouteUpgrades(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream request") }))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+	for _, tc := range []struct{ method, path, upgrade string }{{"GET", "/v1/models", "websocket"}, {"POST", "/v1/responses", "websocket"}, {"GET", "/v1/responses", "h2c"}} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", tc.upgrade)
+		w := httptest.NewRecorder()
+		proxy.New(source{u}, "").ServeHTTP(w, r)
+		if w.Code < 400 || w.Code >= 500 {
+			t.Errorf("%s %s %s: %d", tc.method, tc.path, tc.upgrade, w.Code)
+		}
+	}
+}

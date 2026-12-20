@@ -53,8 +53,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stp: invalid request target", http.StatusBadRequest)
 		return
 	}
-	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+	if _, err := url.QueryUnescape(r.URL.RawQuery); err != nil {
 		http.Error(w, "stp: invalid query", http.StatusBadRequest)
+		return
+	}
+	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || r.URL.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
+		http.Error(w, "stp: unsupported upgrade", http.StatusBadRequest)
 		return
 	}
 	target, code := h.source.Target(r.Method, r.URL.Path)
@@ -94,7 +98,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Host = target.Host
 			for name := range pr.Out.Header {
 				lower := strings.ToLower(name)
-				if lower == "authorization" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-stp-") || lower == "chatgpt-account-id" {
+				if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-stp-") || lower == "chatgpt-account-id" {
 					pr.Out.Header.Del(name)
 				}
 			}
@@ -107,6 +111,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(response *http.Response) error {
 			response.Header.Del("Set-Cookie")
+			response.Trailer.Del("Set-Cookie")
+			if response.StatusCode != http.StatusSwitchingProtocols {
+				response.Body = &filteredTrailers{ReadCloser: response.Body, trailer: response.Trailer}
+			}
 			if response.StatusCode == http.StatusUnauthorized {
 				h.source.Invalidate(generation)
 			}
@@ -133,4 +141,24 @@ func validKey(headers []string, key string) bool {
 	}
 	scheme, token, ok := strings.Cut(headers[0], " ")
 	return ok && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
+}
+
+// filteredTrailers removes upstream cookies both before and after the body is read.
+type filteredTrailers struct {
+	io.ReadCloser
+	trailer http.Header
+}
+
+func (b *filteredTrailers) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.trailer.Del("Set-Cookie")
+	}
+	return n, err
+}
+
+func (b *filteredTrailers) Close() error {
+	err := b.ReadCloser.Close()
+	b.trailer.Del("Set-Cookie")
+	return err
 }

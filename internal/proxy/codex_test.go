@@ -2,7 +2,11 @@ package proxy_test
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,6 +41,10 @@ func TestCodexClient(t *testing.T) {
 				received <- r.Method + " " + r.URL.Path
 				if r.Header.Get("Authorization") != "Bearer upstream" {
 					t.Error("incorrect upstream auth")
+				}
+				if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && r.Method == "GET" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					serveSyntheticWebSocket(t, w, r)
+					return
 				}
 				if r.Method != "POST" || r.URL.Path != "/responses" {
 					http.NotFound(w, r)
@@ -82,4 +90,93 @@ func TestCodexClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// serveSyntheticWebSocket implements the small RFC 6455 subset used by this
+// smoke test. All messages are synthetic and the server runs on loopback.
+func serveSyntheticWebSocket(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	conn, rw, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	digest := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(digest[:]))
+	if err := rw.Flush(); err != nil {
+		t.Error(err)
+		return
+	}
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(rw, header); err != nil {
+		t.Error(err)
+		return
+	}
+	if header[0]&15 != 1 || header[1]&128 == 0 {
+		t.Error("expected masked text request")
+		return
+	}
+	size := uint64(header[1] & 127)
+	if size == 126 {
+		data := make([]byte, 2)
+		if _, err := io.ReadFull(rw, data); err != nil {
+			t.Error(err)
+			return
+		}
+		size = uint64(binary.BigEndian.Uint16(data))
+	}
+	if size == 127 {
+		data := make([]byte, 8)
+		if _, err := io.ReadFull(rw, data); err != nil {
+			t.Error(err)
+			return
+		}
+		size = binary.BigEndian.Uint64(data)
+	}
+	if size > 1<<20 {
+		t.Error("oversized mock request")
+		return
+	}
+	mask := make([]byte, 4)
+	if _, err := io.ReadFull(rw, mask); err != nil {
+		t.Error(err)
+		return
+	}
+	payload := make([]byte, size)
+	if _, err := io.ReadFull(rw, payload); err != nil {
+		t.Error(err)
+		return
+	}
+	for i := range payload {
+		payload[i] ^= mask[i%4]
+	}
+	if !strings.Contains(string(payload), "response.create") {
+		t.Error("unexpected websocket request")
+		return
+	}
+	events := []string{
+		`{"type":"response.created","response":{"id":"resp_test","status":"in_progress","output":[]}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"STP_SMOKE_OK","annotations":[]}]}}`,
+		`{"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`,
+	}
+	for _, event := range events {
+		frame := []byte{0x81}
+		if len(event) < 126 {
+			frame = append(frame, byte(len(event)))
+		} else {
+			frame = append(frame, 126, byte(len(event)>>8), byte(len(event)))
+		}
+		frame = append(frame, event...)
+		if _, err := rw.Write(frame); err != nil {
+			t.Error(err)
+			return
+		}
+	}
+	if err := rw.Flush(); err != nil {
+		t.Error(err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, rw)
 }
