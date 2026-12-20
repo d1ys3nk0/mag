@@ -1,0 +1,49 @@
+---
+
+name: Check
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          test -z "$(gofmt -l cmd internal)"
+          go mod tidy -diff
+          go vet ./...
+          go test -race ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go run github.com/zricethezav/gitleaks/v8@v8.30.0 git --redact --no-banner .
+      - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
+        with:
+          distribution: goreleaser
+          version: v2.18.2
+          args: release --snapshot --clean
+      - name: Check release contents
+        run: |
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
+            archive=(dist/stp_*_"$target".tar.gz)
+            for file in stp LICENSE README.md; do
+              tar tzf "${archive[0]}" | grep -Fx "$file"
+            done
+          done

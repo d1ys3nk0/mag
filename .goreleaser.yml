@@ -1,0 +1,24 @@
+---
+
+version: 2
+
+builds:
+  - main: ./cmd/stp
+    binary: stp
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - '-s -w -X github.com/d1ys3nk0/stp/internal/buildinfo.Version={{.Version}} -X github.com/d1ys3nk0/stp/internal/buildinfo.Commit={{.FullCommit}}'
+
+archives:
+  - name_template: "stp_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    files: [LICENSE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  disable: true

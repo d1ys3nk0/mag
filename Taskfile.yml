@@ -1,0 +1,23 @@
+---
+
+version: '3'
+
+tasks:
+  check:
+    desc: Check formatting, dependencies and behavior
+    cmds:
+      - test -z "$(gofmt -l cmd internal)"
+      - go mod tidy -diff
+      - go vet ./...
+      - go test -race ./...
+      - go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - go run github.com/zricethezav/gitleaks/v8@v8.30.0 git --redact --no-banner .
+  snapshot:
+    desc: Build local macOS and Linux release archives
+    cmds:
+      - goreleaser release --snapshot --clean
+  go:install:
+    desc: Install stp with Go
+    cmds:
+      - go install ./cmd/stp
