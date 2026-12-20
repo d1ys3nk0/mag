@@ -55,7 +55,7 @@ func codexLogin(ctx context.Context, home, method string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("Codex sign-in failed")
+		return errors.New("sign-in with Codex failed")
 	}
 	return nil
 }
@@ -84,7 +84,7 @@ func importFile(path string) (credentials, error) {
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return credentials{}, errors.New("Codex auth file must be a regular file")
+		return credentials{}, errors.New("expected a regular file for Codex auth import")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxRecordSize+1))
 	if err != nil || len(raw) > maxRecordSize {
@@ -107,12 +107,12 @@ func importFile(path string) (credentials, error) {
 		return credentials{}, errors.New("invalid Codex auth document")
 	}
 	if record.Tokens == nil || (record.Mode != "" && record.Mode != "chatgpt") {
-		return credentials{}, errors.New("Codex auth file has no managed ChatGPT subscription session")
+		return credentials{}, errors.New("no managed ChatGPT subscription session in the Codex auth file")
 	}
 	tokens := record.Tokens
 	if provenance := tokens.OAuthProvenance; provenance != nil &&
 		(strings.TrimSuffix(provenance.Issuer, "/") != tokenIssuer || provenance.ClientID != codexClientID) {
-		return credentials{}, errors.New("Codex auth file has an unsupported OAuth issuer or client")
+		return credentials{}, errors.New("unsupported OAuth issuer or client in the Codex auth file")
 	}
 	state := credentials{AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken, AccountID: tokens.AccountID}
 	claims, err := readClaims(state.AccessToken)

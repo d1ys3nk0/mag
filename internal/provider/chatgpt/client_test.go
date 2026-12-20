@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -177,6 +178,73 @@ func TestImportRejectsAPIKeyAndUnknownIssuer(t *testing.T) {
 			}
 			if err := client.Login(t.Context(), "file", path); err == nil || store.saves != 0 {
 				t.Fatal("unsupported credentials were imported")
+			}
+		})
+	}
+}
+
+func TestRefreshSurvivesLeaderCancellation(t *testing.T) {
+	next := fixtureJWT(time.Now().Add(time.Hour))
+	started := make(chan struct{})
+	reply := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-reply:
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": next, "refresh_token": "synthetic-rotated"})
+		case <-r.Context().Done():
+			t.Error("leader cancellation canceled the OAuth exchange")
+		}
+	}))
+	defer upstream.Close()
+	store := &memoryStore{data: fixtureStored(time.Now().Add(-time.Hour))}
+	client := New(store)
+	client.tokenURL = upstream.URL
+	leader, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, _, err := client.Authorization(leader)
+		finished <- err
+	}()
+	<-started
+	cancel()
+	waiter, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	_, _, waitErr := client.Authorization(waiter)
+	close(reply)
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Errorf("waiter did not cancel: %v", waitErr)
+	}
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Errorf("leader should return cancellation after saving: %v", err)
+	}
+	headers, _, err := New(store).Authorization(t.Context())
+	if err != nil || headers.Get("Authorization") != "Bearer "+next || store.saves != 1 {
+		t.Errorf("rotation did not persist across restart: %v", err)
+	}
+}
+
+func TestNestedPermanentRefreshRejection(t *testing.T) {
+	for _, code := range []string{"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"} {
+		t.Run(code, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":{"code":%q,"message":"synthetic"}}`, code)
+			}))
+			defer upstream.Close()
+			store := &memoryStore{data: fixtureStored(time.Now().Add(-time.Hour))}
+			for range 2 {
+				client := New(store)
+				client.tokenURL = upstream.URL
+				if _, _, err := client.Authorization(t.Context()); !errors.Is(err, errReauthenticate) {
+					t.Errorf("expected permanent rejection: %v", err)
+				}
+			}
+			if calls.Load() != 1 || store.saves != 1 {
+				t.Error("revocation must persist across restart")
 			}
 		})
 	}

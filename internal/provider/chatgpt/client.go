@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -130,6 +131,9 @@ func (c *Client) authorize(ctx context.Context) (credentials, uint64, error) {
 	}
 	defer c.release()
 	if err := c.ensureCurrent(ctx); err != nil {
+		return credentials{}, 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return credentials{}, 0, err
 	}
 	return *c.current, c.generation, nil
@@ -294,11 +298,7 @@ func (c *Client) refresh(ctx context.Context, state credentials) (credentials, e
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		var rejection struct {
-			Error string `json:"error"`
-		}
-		_ = decodeResponse(response.Body, &rejection)
-		if response.StatusCode == http.StatusUnauthorized || strings.EqualFold(rejection.Error, "invalid_grant") {
+		if response.StatusCode == http.StatusUnauthorized || isPermanentGrantError(response.Body) {
 			return state, errReauthenticate
 		}
 		return state, fmt.Errorf("ChatGPT token refresh failed (HTTP %d)", response.StatusCode)
@@ -322,4 +322,29 @@ func (c *Client) refresh(ctx context.Context, state credentials) (credentials, e
 		state.AccountEmail = claims.Email
 	}
 	return state, nil
+}
+
+func isPermanentGrantError(body io.Reader) bool {
+	var rejection struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if decodeResponse(body, &rejection) != nil {
+		return false
+	}
+	var code string
+	if json.Unmarshal(rejection.Error, &code) != nil {
+		var detail struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(rejection.Error, &detail) != nil {
+			return false
+		}
+		code = detail.Code
+	}
+	switch strings.ToLower(code) {
+	case "invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated":
+		return true
+	default:
+		return false
+	}
 }
