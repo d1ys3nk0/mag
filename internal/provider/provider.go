@@ -18,6 +18,8 @@ type Store interface {
 type Client interface {
 	Login(ctx context.Context, method, file string) error
 	Status(context.Context) (Status, error)
+	// ReadStatus never rotates credentials while a different process owns the session.
+	ReadStatus(context.Context) (Status, error)
 	Target(method, path string) (*url.URL, int)
 	Authorization(context.Context) (http.Header, uint64, error)
 	Invalidate(uint64)
