@@ -66,7 +66,10 @@ func Load(path string) (*Config, error) {
 						continue
 					}
 					for k := 0; k+1 < len(group.Content); k += 2 {
-						if group.Content[k].Value == "models" && group.Content[k+1].Tag != "!!null" {
+						if group.Content[k].Value == "models" {
+							if group.Content[k+1].Tag == "!!null" {
+								return nil, fmt.Errorf("group %q: models must be a mapping", groups.Content[j].Value)
+							}
 							var p policy.ModelPolicy
 							if err := group.Content[k+1].Decode(&p); err != nil {
 								return nil, fmt.Errorf("group %q: %w", groups.Content[j].Value, err)

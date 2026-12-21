@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,5 +38,57 @@ func TestRejectsInvalidModelsWithGroupContext(t *testing.T) {
 	_, err := config.Load(path)
 	if err == nil || !strings.Contains(err.Error(), "work") || !strings.Contains(err.Error(), "[0]") {
 		t.Fatalf("missing group/index context: %v", err)
+	}
+}
+
+func TestRejectInvalidConfigurations(t *testing.T) {
+	base := "subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  default:\n    subscriptions: [main]\n    strategy: round-robin\n"
+	cases := map[string]string{
+		"unknown field":          base + "    surprise: true\n",
+		"duplicate key":          base + "    strategy: round-robin\n",
+		"unknown subscription":   strings.Replace(base, "[main]", "[missing]", 1),
+		"duplicate subscription": strings.Replace(base, "[main]", "[main, main]", 1),
+		"invalid group":          strings.Replace(base, "default:", "Bad_group:", 1),
+		"unsupported provider":   strings.Replace(base, "chatgpt", "other", 1),
+		"unsupported strategy":   strings.Replace(base, "round-robin", "random", 1),
+		"both rules":             base + "    models: {only: [a], deny: [b]}\n",
+		"empty rule":             base + "    models: {only: []}\n",
+		"duplicate model":        base + "    models: {only: [a, a]}\n",
+		"empty-matching regex":   base + "    models: {only: [{regex: 'a*'}]}\n",
+		"null models":            base + "    models: null\n",
+	}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Load(path); err == nil {
+				t.Fatal("invalid configuration accepted")
+			}
+		})
+	}
+}
+
+func TestDenyModelsAndJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := "subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  default:\n    subscriptions: [main]\n    strategy: round-robin\n    models: {deny: [blocked, {regex: 'o[0-9]+'}]}\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := cfg.Groups["default"].Models
+	if models.Allows("blocked") || models.Allows("o12") || !models.Allows("xo12") {
+		t.Fatal("unexpected deny behavior")
+	}
+	encoded, err := json.Marshal(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"deny":["blocked",{"regex":"o[0-9]+"}]}` {
+		t.Fatalf("unexpected model JSON %s", encoded)
 	}
 }
