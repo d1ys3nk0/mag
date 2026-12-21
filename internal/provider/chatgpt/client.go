@@ -326,7 +326,7 @@ func (c *Client) refresh(ctx context.Context, state credentials) (credentials, e
 			return state, errReauthenticate
 		}
 		err := fmt.Errorf("ChatGPT token refresh failed (HTTP %d)", response.StatusCode)
-		if response.StatusCode == http.StatusTooManyRequests {
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
 			return state, &retryableError{err: err, delay: parseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 		}
 		return state, err
@@ -441,8 +441,8 @@ func (c *Client) deferRetry(err error, minimum time.Duration) {
 			}
 		}
 	}
-	if delay < time.Second {
-		delay = time.Second
+	if delay < 5*time.Second {
+		delay = 5 * time.Second
 	}
 	if minimum > delay {
 		delay = minimum

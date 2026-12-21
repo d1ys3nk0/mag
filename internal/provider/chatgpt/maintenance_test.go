@@ -278,3 +278,139 @@ func TestMaintenanceSchedulesSubscriptionsIndependently(t *testing.T) {
 		}
 	})
 }
+
+func TestMaintenanceRetriesNoFasterThanFiveSecondsNearExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{data: fixtureStored(time.Now().Add(2 * time.Second))}
+		client := New(store)
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return syntheticResponse(503, "{}", nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("initial calls=%d", calls.Load())
+		}
+		if _, _, err := client.Authorization(t.Context()); err == nil {
+			t.Fatal("expected refresh failure")
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("retried within five seconds: %d", calls.Load())
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestMaintenanceHonorsServiceUnavailableRetryAfterDate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{data: fixtureStored(time.Now().Add(2 * time.Minute))}
+		client := New(store)
+		var calls atomic.Int32
+		retryAt := time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat)
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return syntheticResponse(503, "{}", http.Header{"Retry-After": []string{retryAt}}), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		synctest.Wait()
+		time.Sleep(89 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("retried before HTTP date: %d", calls.Load())
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestMaintenanceInvalidationWakesScheduledRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := New(&memoryStore{data: fixtureStored(time.Now().Add(time.Hour))})
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			body, _ := json.Marshal(map[string]string{"access_token": fixtureJWT(time.Now().Add(time.Hour))})
+			return syntheticResponse(200, string(body), nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		synctest.Wait()
+		_, generation, err := client.Authorization(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Invalidate(generation)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("invalidation refreshes=%d", calls.Load())
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestMaintenanceShortNewTokenRefreshesAtHalfLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := New(&memoryStore{data: fixtureStored(time.Now().Add(2 * time.Minute))})
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			body, _ := json.Marshal(map[string]string{"access_token": fixtureJWT(time.Now().Add(4 * time.Minute))})
+			return syntheticResponse(200, string(body), nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		synctest.Wait()
+		time.Sleep(119 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("refreshed too early: %d", calls.Load())
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 2 {
+			t.Fatalf("expected second refresh: %d", calls.Load())
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestMaintenanceSustainedOutageRespectsRetryFloor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := New(&memoryStore{data: fixtureStored(time.Now().Add(15 * time.Second))})
+		var calls atomic.Int32
+		var tooSoon atomic.Bool
+		var previous time.Time
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			now := time.Now()
+			if !previous.IsZero() && now.Sub(previous) < 5*time.Second {
+				tooSoon.Store(true)
+			}
+			previous = now
+			calls.Add(1)
+			return syntheticResponse(503, "{}", nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		cancel()
+		<-done
+		if calls.Load() < 3 || tooSoon.Load() {
+			t.Fatalf("calls=%d tooSoon=%v", calls.Load(), tooSoon.Load())
+		}
+	})
+}
