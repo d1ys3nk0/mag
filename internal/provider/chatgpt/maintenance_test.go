@@ -152,3 +152,129 @@ func TestMaintenanceRetriesSavingRotationWithoutExchange(t *testing.T) {
 		}
 	})
 }
+
+func TestMaintenanceDrainsExchangeAndSharesItWithRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{data: fixtureStored(time.Now().Add(2 * time.Minute))}
+		client := New(store)
+		started := make(chan struct{})
+		reply := make(chan struct{})
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			close(started)
+			<-reply
+			body, _ := json.Marshal(map[string]string{"access_token": fixtureJWT(time.Now().Add(time.Hour))})
+			return syntheticResponse(200, string(body), nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		<-started
+		requestDone := make(chan error, 1)
+		go func() { _, _, err := client.Authorization(t.Context()); requestDone <- err }()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("maintenance returned before exchange completed")
+		default:
+		}
+		close(reply)
+		<-done
+		if err := <-requestDone; err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 1 || store.saves != 1 {
+			t.Fatalf("calls=%d saves=%d", calls.Load(), store.saves)
+		}
+	})
+}
+
+func TestMaintenancePersistsRevocationAndStops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{data: fixtureStored(time.Now().Add(2 * time.Minute))}
+		client := New(store)
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return syntheticResponse(400, `{"error":"invalid_grant"}`, nil), nil
+		})}
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(t.Context(), nil) }()
+		<-done
+		if calls.Load() != 1 || store.saves != 1 {
+			t.Fatalf("calls=%d saves=%d", calls.Load(), store.saves)
+		}
+		if _, _, err := New(store).Authorization(t.Context()); !errors.Is(err, errReauthenticate) {
+			t.Fatalf("restart: %v", err)
+		}
+	})
+}
+
+func TestMaintenanceRecoversAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{data: fixtureStored(time.Now().Add(2 * time.Minute))}
+		client := New(store)
+		started := time.Now()
+		var calls atomic.Int32
+		client.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if time.Since(started) < 3*time.Minute {
+				return syntheticResponse(503, "{}", nil), nil
+			}
+			body, _ := json.Marshal(map[string]string{"access_token": fixtureJWT(time.Now().Add(time.Hour))})
+			return syntheticResponse(200, string(body), nil), nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); client.MaintainCredentials(ctx, nil) }()
+		time.Sleep(90 * time.Second)
+		if _, _, err := client.Authorization(t.Context()); err == nil {
+			t.Fatal("served token with less than one minute remaining")
+		}
+		time.Sleep(12 * time.Minute)
+		synctest.Wait()
+		cancel()
+		<-done
+		if calls.Load() < 2 || store.saves != 1 {
+			t.Fatalf("calls=%d saves=%d", calls.Load(), store.saves)
+		}
+		if _, _, err := client.Authorization(t.Context()); err != nil {
+			t.Fatalf("recovery: %v", err)
+		}
+	})
+}
+
+func TestMaintenanceSchedulesSubscriptionsIndependently(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var first, second atomic.Int32
+		makeClient := func(expiry time.Duration, calls *atomic.Int32) *Client {
+			c := New(&memoryStore{data: fixtureStored(time.Now().Add(expiry))})
+			c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+				calls.Add(1)
+				body, _ := json.Marshal(map[string]string{"access_token": fixtureJWT(time.Now().Add(time.Hour))})
+				return syntheticResponse(200, string(body), nil), nil
+			})}
+			return c
+		}
+		a, b := makeClient(10*time.Minute, &first), makeClient(20*time.Minute, &second)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{}, 2)
+		go func() { a.MaintainCredentials(ctx, nil); done <- struct{}{} }()
+		go func() { b.MaintainCredentials(ctx, nil); done <- struct{}{} }()
+		time.Sleep(6 * time.Minute)
+		synctest.Wait()
+		if first.Load() != 1 || second.Load() != 0 {
+			t.Fatalf("first=%d second=%d", first.Load(), second.Load())
+		}
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		cancel()
+		<-done
+		<-done
+		if second.Load() != 1 {
+			t.Fatalf("second=%d", second.Load())
+		}
+	})
+}

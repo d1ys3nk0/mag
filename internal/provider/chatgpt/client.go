@@ -441,6 +441,9 @@ func (c *Client) deferRetry(err error, minimum time.Duration) {
 			}
 		}
 	}
+	if delay < time.Second {
+		delay = time.Second
+	}
 	if minimum > delay {
 		delay = minimum
 	}
