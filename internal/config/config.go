@@ -1,0 +1,137 @@
+// Package config loads and validates the server configuration.
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+
+	"github.com/d1ys3nk0/stp/internal/policy"
+	"go.yaml.in/yaml/v3"
+)
+
+type Config struct {
+	Server        Server                  `yaml:"server" json:"server"`
+	Subscriptions map[string]Subscription `yaml:"subscriptions" json:"subscriptions"`
+	Groups        map[string]Group        `yaml:"groups" json:"groups"`
+}
+type Server struct {
+	Host string `yaml:"host" json:"host"`
+	Port int    `yaml:"port" json:"port"`
+	Auth Auth   `yaml:"auth" json:"auth"`
+}
+type Auth struct {
+	Enabled   bool   `yaml:"enabled" json:"enabled"`
+	APIKeyEnv string `yaml:"api_key_env" json:"api_key_env"`
+}
+type Subscription struct {
+	Provider string `yaml:"provider" json:"provider"`
+}
+type Group struct {
+	Subscriptions []string            `yaml:"subscriptions" json:"subscriptions"`
+	Strategy      string              `yaml:"strategy" json:"strategy"`
+	Models        *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
+}
+
+var subscriptionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+var groupName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, Auth: Auth{APIKeyEnv: "STP_API_KEY"}}}
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if len(root.Content) > 0 {
+		top := root.Content[0]
+		if top.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(top.Content); i += 2 {
+				if top.Content[i].Value != "groups" {
+					continue
+				}
+				groups := top.Content[i+1]
+				if groups.Kind != yaml.MappingNode {
+					continue
+				}
+				for j := 0; j+1 < len(groups.Content); j += 2 {
+					group := groups.Content[j+1]
+					if group.Kind != yaml.MappingNode {
+						continue
+					}
+					for k := 0; k+1 < len(group.Content); k += 2 {
+						if group.Content[k].Value == "models" && group.Content[k+1].Tag != "!!null" {
+							var p policy.ModelPolicy
+							if err := group.Content[k+1].Decode(&p); err != nil {
+								return nil, fmt.Errorf("group %q: %w", groups.Content[j].Value, err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(c); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("config: multiple YAML documents")
+		}
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
+		return nil, fmt.Errorf("server requires a host and valid port")
+	}
+	if c.Server.Auth.APIKeyEnv == "" {
+		return nil, fmt.Errorf("server.auth.api_key_env must not be empty")
+	}
+	if len(c.Subscriptions) == 0 || len(c.Groups) == 0 {
+		return nil, fmt.Errorf("subscriptions and groups must not be empty")
+	}
+	for name, sub := range c.Subscriptions {
+		if !subscriptionName.MatchString(name) {
+			return nil, fmt.Errorf("invalid subscription name %q", name)
+		}
+		if sub.Provider != "chatgpt" {
+			return nil, fmt.Errorf("subscription %q: unsupported provider %q", name, sub.Provider)
+		}
+	}
+	for name, group := range c.Groups {
+		if !groupName.MatchString(name) {
+			return nil, fmt.Errorf("invalid group name %q", name)
+		}
+		if group.Strategy != "round-robin" {
+			return nil, fmt.Errorf("group %q: strategy must be round-robin", name)
+		}
+		if len(group.Subscriptions) == 0 {
+			return nil, fmt.Errorf("group %q: subscriptions must not be empty", name)
+		}
+		seen := map[string]bool{}
+		provider := ""
+		for i, subName := range group.Subscriptions {
+			sub, ok := c.Subscriptions[subName]
+			if !ok {
+				return nil, fmt.Errorf("group %q subscription[%d]: unknown subscription %q", name, i, subName)
+			}
+			if seen[subName] {
+				return nil, fmt.Errorf("group %q subscription[%d]: duplicate subscription %q", name, i, subName)
+			}
+			seen[subName] = true
+			if provider != "" && provider != sub.Provider {
+				return nil, fmt.Errorf("group %q: providers must match", name)
+			}
+			provider = sub.Provider
+		}
+	}
+	return c, nil
+}
