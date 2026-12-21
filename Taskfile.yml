@@ -21,3 +21,20 @@ tasks:
     desc: Install stp with Go
     cmds:
       - go install ./cmd/stp
+  docker:build:
+    desc: Build a local STP image for the Docker host
+    cmds:
+      - |
+        docker buildx build --load -t stp:local \
+          --build-arg "GO_VERSION=$(awk '$1 == "go" {print $2}' go.mod)" \
+          --build-arg "COMMIT=$(git rev-parse HEAD)" .
+  docker:test:
+    desc: Exercise the local image with an isolated subscription
+    cmds:
+      - docker compose -f compose.yml config -q
+      - sh scripts/smoke-image.sh stp:local
+  docker:check:
+    desc: Build and verify the local image
+    cmds:
+      - task: docker:build
+      - task: docker:test

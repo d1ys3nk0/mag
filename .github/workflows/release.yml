@@ -27,9 +27,11 @@ jobs:
     uses: ./.github/workflows/check.yml
   publish:
     needs: [validate-tag, check]
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -46,3 +48,41 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-platform image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REVISION: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${RELEASE_TAG#v}
+          minor=${version%.*}
+          go_version=$(awk '$1 == "go" {print $2; exit}' go.mod)
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --build-arg "GO_VERSION=$go_version" --build-arg "VERSION=$version" --build-arg "COMMIT=$REVISION" \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --tag "ghcr.io/d1ys3nk0/stp:$version" --tag "ghcr.io/d1ys3nk0/stp:$minor" --tag ghcr.io/d1ys3nk0/stp:latest .
+  verify-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Verify published release and image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh scripts/verify-release.sh
