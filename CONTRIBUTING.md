@@ -27,12 +27,12 @@ Before claiming live compatibility, use a dedicated authorized test profile and 
 
 ## Design
 
-Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Profiles coordinate ownership across processes. The credential package persists opaque session data. A provider owns sign-in, authorization, refresh, status and fixed upstream routing. Register new implementations in the CLI and test their supported routes and identity rules.
+Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Subscriptions coordinate ownership across processes. The credential package persists opaque session data. A provider owns sign-in, authorization, refresh, status and fixed upstream routing. Register new implementations at the subscription boundary and test their supported routes and identity rules.
 
 Keep inference bodies out of the provider interface. The proxy handles transport and optional client authentication. Cover any new header exception with a focused test and explain why it is necessary. Use synthetic data and exercise observable behavior at the smallest useful public boundary.
 
 ## Container checks and releases
 
-Run `task docker:build` to build `stp:local`, `task docker:test` to test that image against the current commit, or `task docker:check` for both. Use Docker with Buildx, recent Compose v2 or newer and OpenSSL. The test runs a Python HTTPS fixture in an isolated Docker network, uses the invoking UID for a temporary bind mount and exercises refresh, lock contention, shutdown and recreation. It requires no subscription. The standard `task check` does not require Docker.
+Run `task docker:build` to build `stp:local`, `task docker:test` to test that image against the current commit, or `task docker:check` for both. Use Docker with Buildx, recent Compose v2 or newer and OpenSSL. The test runs a Python HTTPS fixture in an isolated Docker network, uses the invoking UID for a temporary bind mount and exercises multiple synthetic subscriptions, missing and invalid credentials, authentication, routing, model policy, refresh, lock contention, shutdown and recreation. It requires no subscription. The standard `task check` does not require Docker.
 
 Branch pushes and pull requests build both Linux architectures and test the native Ubuntu runner image. Only a canonical `vX.Y.Z` release tag publishes archives and a multi-platform GHCR image tagged `X.Y.Z`, `X.Y` and `latest`. Release tags advance both moving aliases, so publish stable versions in order. The release job needs package write permission. Keep the package linked to the source repository and check its visibility against the repository before announcing a release. The final job checks archive hashes, manifests, build metadata and the pulled image.

@@ -1,0 +1,15 @@
+---
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  auth:
+    enabled: false
+    api_key_env: STP_API_KEY
+subscriptions:
+  main:
+    provider: chatgpt
+groups:
+  default:
+    subscriptions: [main]
+    strategy: round-robin

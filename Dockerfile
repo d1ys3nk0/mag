@@ -15,8 +15,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /stp /stp
-ENV STP_HOME=/data STP_CREDENTIAL_STORE=file
+ENV STP_HOME=/data STP_CREDENTIAL_STORE=file STP_CONFIG=/config.yaml
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/stp"]
-CMD ["run", "main", "--host", "0.0.0.0"]
+CMD ["run"]

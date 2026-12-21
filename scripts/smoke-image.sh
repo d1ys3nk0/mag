@@ -6,7 +6,6 @@ revision=${3:-$(git rev-parse HEAD)}
 test "$(docker run --rm --pull never --network none --read-only "$image" version)" = "stp $version ($revision)"
 test "$(docker image inspect -f '{{.Config.User}}' "$image")" = 65532:65532
 
-# Use a private project and a fresh bind mount, even on a working installation.
 tmp=$(mktemp -d)
 project=stp-smoke-$$
 compose() {
@@ -21,6 +20,26 @@ trap 'exit 1' HUP INT TERM
 cp compose.yml "$tmp/"
 cp scripts/mock-subscription.py "$tmp/"
 mkdir -m 700 "$tmp/data"
+cat > "$tmp/config.yaml" <<'YAML'
+---
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  auth:
+    enabled: false
+    api_key_env: STP_API_KEY
+subscriptions:
+  main: {provider: chatgpt}
+  second: {provider: chatgpt}
+groups:
+  default: {subscriptions: [main], strategy: round-robin}
+  pool:
+    subscriptions: [main, second]
+    strategy: round-robin
+    models: {only: [gpt-5]}
+  shared: {subscriptions: [main, second], strategy: round-robin}
+YAML
 cat > "$tmp/test.yml" <<YAML
 ---
 
@@ -33,6 +52,7 @@ services:
     ports: !reset []
     environment:
       SSL_CERT_FILE: /cert.pem
+      STP_API_KEY: synthetic-client-key
     volumes:
       - ./cert.pem:/cert.pem:ro
   upstream:
@@ -64,47 +84,99 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$tmp/cert.cnf" \
     cat "$tmp/openssl.log" >&2
     exit 1
 }
-echo '{"tokens":{"account_id":"test","access_token":"fake.eyJleHAiOjF9.synthetic","refresh_token":"synthetic-once"}}' > "$tmp/auth.json"
-cp "$tmp/auth.json" "$tmp/original"
-if docker run --rm --network none --read-only "$image" add main -p chatgpt >"$tmp/error" 2>&1; then exit 1; fi
-grep -q /data "$tmp/error"
+for name in main second; do
+    printf '{"tokens":{"account_id":"%s","access_token":"fake.eyJleHAiOjF9.synthetic","refresh_token":"synthetic-%s-0"}}\n' "$name" "$name" > "$tmp/$name.json"
+done
+cp "$tmp/main.json" "$tmp/original"
 compose up -d upstream
-compose run --rm -T stp add main -p chatgpt
-if compose run --rm -T stp >"$tmp/error" 2>&1; then exit 1; fi
-grep -q 'no ChatGPT credentials' "$tmp/error"
-sed 's/synthetic-once/synthetic-invalid/' "$tmp/original" > "$tmp/invalid.json"
-compose run --rm -T -v "$tmp/invalid.json:/auth.json:ro" stp auth main --file /auth.json
-if compose run --rm -T stp >"$tmp/error" 2>&1; then exit 1; fi
-grep -q 'reauthenticate' "$tmp/error"
-compose run --rm -T -v "$tmp/auth.json:/auth.json:ro" stp auth main --file /auth.json
-cmp "$tmp/original" "$tmp/auth.json"
-compose run --rm -T stp list --json | grep -q '"authenticated":true'
+compose run --rm -T stp validate
+if compose run --rm -T stp >"$tmp/error" 2>&1; then echo 'missing credentials accepted' >&2; exit 1; fi
+grep -q 'credentials' "$tmp/error"
+compose run --rm -T -v "$tmp/main.json:/auth.json:ro" stp auth main --file /auth.json
+cmp "$tmp/original" "$tmp/main.json"
+if compose run --rm -T stp >"$tmp/error" 2>&1; then echo 'missing second subscription accepted' >&2; exit 1; fi
+grep -q 'second' "$tmp/error"
+sed 's/synthetic-second-0/synthetic-invalid/' "$tmp/second.json" > "$tmp/invalid.json"
+compose run --rm -T -v "$tmp/invalid.json:/auth.json:ro" stp auth second --file /auth.json
+if compose run --rm -T stp >"$tmp/error" 2>&1; then echo 'invalid subscription accepted' >&2; exit 1; fi
+grep -q 'second' "$tmp/error"
+compose run --rm -T -v "$tmp/second.json:/auth.json:ro" stp auth second --file /auth.json
 
-start_and_probe() {
+start() {
     compose up -d --force-recreate stp
-    compose exec -T upstream python - <<'PY' || { echo "STP probe failed" >&2; exit 1; }
-import json, time, urllib.request
-for _ in range(30):
+    compose exec -T upstream python - <<'PY'
+import time, urllib.request
+for _ in range(40):
     try:
-        with urllib.request.urlopen("http://stp:8080/v1/models", timeout=2) as response:
-            assert json.load(response) == {"models": []}
+        urllib.request.urlopen("http://stp:8080/v1/models", timeout=2).close()
         break
     except OSError:
-        time.sleep(0.3)
+        time.sleep(0.25)
 else:
-    raise SystemExit("STP did not serve models")
+    raise SystemExit("STP did not start")
 PY
 }
-start_and_probe
-if compose run --rm -T stp del main >"$tmp/error" 2>&1; then exit 1; fi
-grep -q 'profile is in use' "$tmp/error"
-check_logs() {
-    compose logs stp > "$tmp/logs"
-    if grep -Eq 'synthetic-|fake\.' "$tmp/logs"; then exit 1; fi
-}
-check_logs
+start
+if compose run --rm -T stp logout main >"$tmp/error" 2>&1; then echo 'active credential was unlocked' >&2; exit 1; fi
+grep -q 'in use' "$tmp/error"
+compose exec -T upstream python - <<'PY'
+import json, urllib.error, urllib.request
+
+def request(path, session=None, model="gpt-5", key=None):
+    headers = {"Content-Type": "application/json"}
+    if session:
+        headers["session-id"] = session
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request("http://stp:8080" + path, json.dumps({"model": model}).encode(), headers)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+assert request("/v1/responses")[0] == 200
+first = request("/pool/v1/responses", "conversation-one")[1]["account"]
+second = request("/pool/v1/responses", "conversation-two")[1]["account"]
+assert {first, second} == {"main", "second"}
+assert request("/pool/v1/responses", "conversation-one")[1]["account"] == first
+assert request("/pool/v1/responses", "conversation-three", "other")[0] == 403
+assert request("/pool/v1/responses")[0] == 400
+assert request("/shared/v1/responses", "shared-one")[0] == 200
+open("/tmp/stp-binding", "w", encoding="utf-8").write(first)
+PY
+compose logs stp > "$tmp/logs"
+if grep -Eq 'synthetic-|fake\.' "$tmp/logs"; then echo 'credential leaked to logs' >&2; exit 1; fi
 compose stop stp
 test "$(docker inspect -f '{{.State.ExitCode}}' "$(compose ps -aq stp)")" = 0
-start_and_probe
-check_logs
-echo "STP image passed refresh, locking and recreation checks"
+compose exec -T upstream python - <<'PY'
+import ssl, urllib.request
+urllib.request.urlopen("https://chatgpt.com/control/expire", context=ssl._create_unverified_context()).close()
+PY
+start
+compose exec -T upstream python - <<'PY'
+import json, urllib.request
+req = urllib.request.Request("http://stp:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "session-id":"conversation-one"})
+with urllib.request.urlopen(req) as response:
+    assert json.load(response)["account"] == open("/tmp/stp-binding", encoding="utf-8").read()
+PY
+compose stop stp
+sed 's/enabled: false/enabled: true/' "$tmp/config.yaml" > "$tmp/config.new"
+mv "$tmp/config.new" "$tmp/config.yaml"
+compose up -d --force-recreate stp
+compose exec -T upstream python - <<'PY'
+import time, urllib.error, urllib.request
+for _ in range(40):
+    try:
+        urllib.request.urlopen("http://stp:8080/v1/models", timeout=2)
+    except urllib.error.HTTPError as err:
+        if err.code == 401:
+            break
+    except OSError:
+        time.sleep(0.25)
+else:
+    raise SystemExit("authentication did not reject request")
+req = urllib.request.Request("http://stp:8080/v1/models", headers={"Authorization":"Bearer synthetic-client-key"})
+assert urllib.request.urlopen(req).status == 200
+PY
+echo 'STP image passed synthetic startup, routing, policy, authentication, refresh, locking and restart checks'
