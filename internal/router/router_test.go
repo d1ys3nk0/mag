@@ -72,3 +72,57 @@ func TestRemovedMemberAndMissingIdentity(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+type revoked struct {
+	fake
+	checks int
+}
+
+func (f *revoked) Authorization(context.Context) (http.Header, uint64, error) {
+	f.checks++
+	return nil, 0, provider.ErrReauthenticate
+}
+func TestRevokedMemberIsNotRevalidated(t *testing.T) {
+	bad := &revoked{fake: fake{"a"}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: bad}, "b": {Client: &fake{"b"}}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	for _, id := range []string{"x", "y", "z"} {
+		if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{id}}); code != 0 {
+			t.Fatal(code)
+		}
+	}
+	if bad.checks != 1 {
+		t.Fatalf("revoked authorization attempts: %d", bad.checks)
+	}
+}
+
+func TestChangedAccountConflictsAndConcurrentRequestsStayPinned(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	results := make(chan string, 20)
+	for i := 0; i < 20; i++ {
+		go func() {
+			s, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"same"}})
+			if code != 0 {
+				results <- "error"
+				return
+			}
+			h, _, _ := s.Authorization(context.Background())
+			results <- h.Get("Chatgpt-Account-Id")
+		}()
+	}
+	first := <-results
+	for i := 1; i < 20; i++ {
+		if got := <-results; got != first {
+			t.Fatalf("binding changed from %s to %s", first, got)
+		}
+	}
+	reg.Subscriptions[first].Client = &fake{"changed"}
+	route, _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"same"}}); code != http.StatusConflict {
+		t.Fatal(code)
+	}
+}

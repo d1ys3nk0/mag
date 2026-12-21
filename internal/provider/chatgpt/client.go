@@ -26,7 +26,7 @@ const (
 	maxRecordSize = 1 << 20
 )
 
-var errReauthenticate = errors.New("ChatGPT credentials were rejected; reauthenticate with stp auth")
+var errReauthenticate = provider.ErrReauthenticate
 
 type credentials struct {
 	AccessToken  string `json:"access_token"`

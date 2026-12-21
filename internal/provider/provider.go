@@ -3,10 +3,13 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"time"
 )
+
+var ErrReauthenticate = errors.New("subscription credentials were rejected; reauthenticate with stp auth")
 
 // Store holds a single profile's opaque credentials.
 type Store interface {

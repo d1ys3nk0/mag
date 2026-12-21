@@ -102,7 +102,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 		}
 		headers, _, err := s.Client.Authorization(ctx)
 		if err != nil {
-			r.health[name] = time.Now().Add(5 * time.Second)
+			r.markFailure(name, err)
 			continue
 		}
 		account := headers.Get("Chatgpt-Account-Id")
@@ -151,7 +151,7 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	}
 	h, _, err := s.Client.Authorization(ctx)
 	if err != nil {
-		r.health[b.Subscription] = time.Now().Add(5 * time.Second)
+		r.markFailure(b.Subscription, err)
 		return nil, http.StatusServiceUnavailable
 	}
 	if h.Get("Chatgpt-Account-Id") != b.Account {
@@ -168,11 +168,19 @@ func (r *Router) available(ctx context.Context, name string, c provider.Client) 
 		return false
 	}
 	if _, err := c.Status(ctx); err != nil {
-		r.health[name] = time.Now().Add(5 * time.Second)
+		r.markFailure(name, err)
 		return false
 	}
 	delete(r.health, name)
 	return true
+}
+
+func (r *Router) markFailure(name string, err error) {
+	if errors.Is(err, provider.ErrReauthenticate) {
+		r.health[name] = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+		return
+	}
+	r.health[name] = time.Now().Add(5 * time.Second)
 }
 
 type source struct {
@@ -185,7 +193,7 @@ func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error)
 	h, g, err := s.Client.Authorization(ctx)
 	if err != nil {
 		s.router.mu.Lock()
-		s.router.health[s.name] = time.Now().Add(5 * time.Second)
+		s.router.markFailure(s.name, err)
 		s.router.mu.Unlock()
 	}
 	return h, g, err
