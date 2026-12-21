@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 type Binding struct {
@@ -75,4 +76,178 @@ func (s *Store) Put(group, id string, b Binding) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// ErrConflict reports an ambiguous or incompatible conversation identity.
+var ErrConflict = errors.New("conflicting affinity identities")
+
+type sessionBinding struct {
+	Standalone *Binding `json:"standalone,omitempty"`
+	Threads    []string `json:"threads,omitempty"`
+}
+type groupBindings struct {
+	Threads  map[string]Binding        `json:"threads"`
+	Sessions map[string]sessionBinding `json:"sessions"`
+}
+
+func hashID(kind, id string) string {
+	sum := sha256.Sum256([]byte(kind + "\x00" + id))
+	return hex.EncodeToString(sum[:])
+}
+
+// Reconcile atomically resolves or creates a binding and associates supplied identities.
+// selectBinding validates an existing binding or selects a new one when passed nil.
+func (s *Store) Reconcile(group, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return Binding{}, err
+	}
+	groupKey := hashID("group", group)
+	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return Binding{}, err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return Binding{}, err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	path := filepath.Join(s.dir, "group-"+groupKey+".json")
+	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if err = json.Unmarshal(raw, &doc); err != nil || doc.Threads == nil || doc.Sessions == nil {
+			return Binding{}, errors.New("invalid affinity group")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Binding{}, err
+	}
+	tk, sk := "", ""
+	if thread != "" {
+		tk = hashID("thread", thread)
+	}
+	if session != "" {
+		sk = hashID("session", session)
+	}
+	tb, hasThread := doc.Threads[tk]
+	sb, hasSession := doc.Sessions[sk]
+	// The old format did not record the identifier type, so it cannot be migrated safely.
+	for _, item := range []struct {
+		id    string
+		known bool
+	}{{thread, hasThread}, {session, hasSession}} {
+		if item.id != "" && !item.known {
+			if _, found, err := s.Get(group, item.id); err != nil {
+				return Binding{}, err
+			} else if found {
+				return Binding{}, ErrConflict
+			}
+		}
+	}
+	var existing *Binding
+	if thread != "" {
+		if hasThread {
+			existing = &tb
+		}
+		if session != "" && hasSession && sb.Standalone != nil {
+			if existing != nil && *existing != *sb.Standalone {
+				return Binding{}, ErrConflict
+			}
+			if existing == nil {
+				b := *sb.Standalone
+				existing = &b
+			}
+		}
+	} else if session != "" && hasSession {
+		if sb.Standalone != nil {
+			b := *sb.Standalone
+			existing = &b
+		} else if len(sb.Threads) > 1 {
+			return Binding{}, ErrConflict
+		} else if len(sb.Threads) == 1 {
+			b, ok := doc.Threads[sb.Threads[0]]
+			if !ok {
+				return Binding{}, errors.New("invalid affinity session")
+			}
+			existing = &b
+		}
+	}
+	b, err := selectBinding(existing)
+	if err != nil {
+		return Binding{}, err
+	}
+	if b.Subscription == "" || b.Account == "" {
+		return Binding{}, errors.New("invalid affinity binding")
+	}
+	if existing != nil && b != *existing {
+		return Binding{}, ErrConflict
+	}
+	changed := false
+	if thread != "" {
+		if !hasThread {
+			doc.Threads[tk] = b
+			changed = true
+		}
+		if session != "" {
+			if sb.Standalone != nil {
+				sb.Standalone = nil
+				changed = true
+			}
+			found := false
+			for _, v := range sb.Threads {
+				if v == tk {
+					found = true
+					break
+				}
+			}
+			if !found {
+				sb.Threads = append(sb.Threads, tk)
+				changed = true
+			}
+			doc.Sessions[sk] = sb
+		}
+	}
+	if thread == "" && session != "" && !hasSession {
+		sb.Standalone = &b
+		doc.Sessions[sk] = sb
+		changed = true
+	}
+	if changed {
+		if err := writeGroup(s.dir, path, doc); err != nil {
+			return Binding{}, err
+		}
+	}
+	return b, nil
+}
+func writeGroup(dir, path string, doc groupBindings) error {
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".group-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err = f.Chmod(0600); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

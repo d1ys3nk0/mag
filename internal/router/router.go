@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -64,38 +63,69 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 func (r *Router) selectSource(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id := ""
+	thread, session := "", ""
 	if path != "/v1/models" {
-		for _, name := range []string{"thread-id", "session-id"} {
-			values := h.Values(name)
+		for _, item := range []struct {
+			name string
+			out  *string
+		}{{"thread-id", &thread}, {"session-id", &session}} {
+			values := h.Values(item.name)
 			if len(values) > 1 {
 				return nil, http.StatusBadRequest
 			}
-			if len(values) == 1 && values[0] != "" {
-				id = values[0]
-				break
+			if len(values) == 1 {
+				*item.out = values[0]
 			}
 		}
-		if id == "" && len(g.Subscriptions) > 1 {
+		if thread == "" && session == "" && len(g.Subscriptions) > 1 {
 			return nil, http.StatusBadRequest
 		}
 	}
-	if id != "" {
-		binding, found, err := r.bindings.Get(group, id)
-		if err != nil {
-			return nil, http.StatusServiceUnavailable
-		}
-		if found {
-			return r.bound(ctx, g, binding)
-		}
+	if thread == "" && session == "" {
+		s, _, code := r.pick(ctx, group, g, path, h)
+		return s, code
 	}
+	var selected proxy.Source
+	status := 0
+	_, err := r.bindings.Reconcile(group, thread, session, func(existing *affinity.Binding) (affinity.Binding, error) {
+		if existing != nil {
+			if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
+				status = http.StatusBadRequest
+				return affinity.Binding{}, errors.New("conflicting account")
+			}
+			selected, status = r.bound(ctx, g, *existing)
+			if status != 0 {
+				return affinity.Binding{}, errors.New("bound subscription unavailable")
+			}
+			return *existing, nil
+		}
+		var b affinity.Binding
+		selected, b, status = r.pick(ctx, group, g, path, h)
+		if status != 0 {
+			return affinity.Binding{}, errors.New("subscription unavailable")
+		}
+		return b, nil
+	})
+	if err != nil {
+		if status != 0 {
+			return nil, status
+		}
+		if errors.Is(err, affinity.ErrConflict) {
+			return nil, http.StatusConflict
+		}
+		return nil, http.StatusServiceUnavailable
+	}
+	return selected, 0
+}
+
+func (r *Router) pick(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, affinity.Binding, int) {
 	start := 0
 	if path != "/v1/models" {
 		start = r.next.Start(group, len(g.Subscriptions))
 	}
 	for n := 0; n < len(g.Subscriptions); n++ {
 		if ctx.Err() != nil {
-			return nil, http.StatusServiceUnavailable
+			return nil, affinity.Binding{}, http.StatusServiceUnavailable
 		}
 		index := (start + n) % len(g.Subscriptions)
 		name := g.Subscriptions[index]
@@ -106,7 +136,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 		headers, _, err := s.Client.Authorization(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, http.StatusServiceUnavailable
+				return nil, affinity.Binding{}, http.StatusServiceUnavailable
 			}
 			r.markFailure(name, err)
 			continue
@@ -116,27 +146,16 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			continue
 		}
 		if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != account) {
-			return nil, http.StatusBadRequest
-		}
-		if id != "" {
-			b := affinity.Binding{Subscription: name, Account: account}
-			if err := r.bindings.Put(group, id, b); err != nil {
-				if errors.Is(err, os.ErrExist) {
-					b, _, err = r.bindings.Get(group, id)
-					if err == nil {
-						return r.bound(ctx, g, b)
-					}
-				}
-				return nil, http.StatusServiceUnavailable
-			}
+			return nil, affinity.Binding{}, http.StatusBadRequest
 		}
 		if path != "/v1/models" {
 			r.next.Selected(group, index, len(g.Subscriptions))
 		}
-		return &source{Client: s.Client, router: r, name: name}, 0
+		return &source{Client: s.Client, router: r, name: name}, affinity.Binding{Subscription: name, Account: account}, 0
 	}
-	return nil, http.StatusServiceUnavailable
+	return nil, affinity.Binding{}, http.StatusServiceUnavailable
 }
+
 func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) (proxy.Source, int) {
 	present := false
 	for _, name := range g.Subscriptions {

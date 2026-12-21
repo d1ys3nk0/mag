@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/d1ys3nk0/stp/internal/affinity"
 	"github.com/d1ys3nk0/stp/internal/config"
 	"github.com/d1ys3nk0/stp/internal/provider"
 	"github.com/d1ys3nk0/stp/internal/router"
@@ -268,5 +269,149 @@ func TestV1GroupAndDefaultRouteAreDistinct(t *testing.T) {
 		if h.Get("Chatgpt-Account-Id") != tc.want {
 			t.Fatalf("%s selected %s", tc.path, h.Get("Chatgpt-Account-Id"))
 		}
+	}
+}
+
+func TestSessionThreadAliasTransitions(t *testing.T) {
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	selectAccount := func(r *router.Router, thread, session string) (string, int) {
+		route, _ := r.Resolve("POST", "/v1/responses")
+		h := http.Header{}
+		if thread != "" {
+			h.Set("thread-id", thread)
+		}
+		if session != "" {
+			h.Set("session-id", session)
+		}
+		s, code := route.Select(context.Background(), h)
+		if code != 0 {
+			return "", code
+		}
+		auth, _, _ := s.Authorization(context.Background())
+		return auth.Get("Chatgpt-Account-Id"), 0
+	}
+	r := router.New(cfg, reg)
+	a, code := selectAccount(r, "", "s")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	if got, code := selectAccount(r, "t", "s"); code != 0 || got != a {
+		t.Fatalf("session to thread: %s %d expected %s", got, code, a)
+	}
+	if got, code := selectAccount(router.New(cfg, reg), "", "s"); code != 0 || got != a {
+		t.Fatalf("restart: %s %d", got, code)
+	}
+}
+
+func TestSharedSessionThreadsAndIndependentConflicts(t *testing.T) {
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	selectAccount := func(r *router.Router, thread, session string) (string, int) {
+		route, _ := r.Resolve("POST", "/v1/responses")
+		h := http.Header{}
+		if thread != "" {
+			h.Set("thread-id", thread)
+		}
+		if session != "" {
+			h.Set("session-id", session)
+		}
+		s, code := route.Select(context.Background(), h)
+		if code != 0 {
+			return "", code
+		}
+		auth, _, _ := s.Authorization(context.Background())
+		return auth.Get("Chatgpt-Account-Id"), 0
+	}
+	r := router.New(cfg, reg)
+	first, code := selectAccount(r, "thread-1", "shared")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	second, code := selectAccount(r, "thread-2", "shared")
+	if code != 0 || second == first {
+		t.Fatalf("threads: %s %s %d", first, second, code)
+	}
+	r = router.New(cfg, reg)
+	if _, code = selectAccount(r, "", "shared"); code != http.StatusConflict {
+		t.Fatalf("ambiguous: %d", code)
+	}
+	if got, code := selectAccount(r, "thread-1", "shared"); code != 0 || got != first {
+		t.Fatalf("first thread %s %d", got, code)
+	}
+	if got, code := selectAccount(r, "thread-2", "shared"); code != 0 || got != second {
+		t.Fatalf("second thread %s %d", got, code)
+	}
+	x, code := selectAccount(r, "independent", "")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	y, code := selectAccount(r, "", "independent-session")
+	if code != 0 || x == y {
+		t.Fatalf("independent initial: %s %s %d", x, y, code)
+	}
+	if _, code := selectAccount(r, "independent", "independent-session"); code != http.StatusConflict {
+		t.Fatalf("conflicting independent bindings: %d", code)
+	}
+}
+
+func TestAffinityNamespacesAndConcurrentRouters(t *testing.T) {
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	r := router.New(cfg, reg)
+	route, _ := r.Resolve("POST", "/v1/responses")
+	selectHeader := func(route proxy.Route, h http.Header) (string, int) {
+		s, code := route.Select(context.Background(), h)
+		if code != 0 {
+			return "", code
+		}
+		auth, _, _ := s.Authorization(context.Background())
+		return auth.Get("Chatgpt-Account-Id"), 0
+	}
+	a, code := selectHeader(route, http.Header{"Thread-Id": []string{"same"}})
+	if code != 0 {
+		t.Fatal(code)
+	}
+	b, code := selectHeader(route, http.Header{"Session-Id": []string{"same"}})
+	if code != 0 || a == b {
+		t.Fatalf("namespace collision %s %s %d", a, b, code)
+	}
+	routes := make([]proxy.Route, 12)
+	for i := range routes {
+		routes[i], _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	}
+	results := make(chan string, len(routes))
+	for _, route := range routes {
+		go func(route proxy.Route) {
+			got, code := selectHeader(route, http.Header{"Thread-Id": []string{"concurrent"}, "Session-Id": []string{"shared"}})
+			if code != 0 {
+				results <- "error"
+				return
+			}
+			results <- got
+		}(route)
+	}
+	first := <-results
+	for i := 1; i < len(routes); i++ {
+		if got := <-results; got != first {
+			t.Fatalf("concurrent bindings %s %s", first, got)
+		}
+	}
+	restarted, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	if got, code := selectHeader(restarted, http.Header{"Session-Id": []string{"shared"}}); code != 0 || got != first {
+		t.Fatalf("restart %s %d", got, code)
+	}
+}
+
+func TestLegacyUntypedBindingFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	if err := affinity.New(root).Put("default", "old-id", affinity.Binding{Subscription: "a", Account: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"old-id"}}); code != http.StatusConflict {
+		t.Fatalf("legacy identity: %d", code)
 	}
 }
