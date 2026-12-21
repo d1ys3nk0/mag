@@ -123,3 +123,45 @@ func TestRestrictedWebSocketRejectsOversizeMessage(t *testing.T) {
 		t.Fatalf("expected close 1009, got %v", err)
 	}
 }
+
+func TestRestrictedWebSocketRelaysControlFrames(t *testing.T) {
+	pong := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.SetPongHandler(func(s string) error { pong <- s; return nil })
+		_ = c.WriteControl(websocket.PingMessage, []byte("synthetic-ping"), time.Now().Add(time.Second))
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, Models: allowedModel("allowed"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, ""))
+	defer server.Close()
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _, _ = c.ReadMessage() }()
+	select {
+	case got := <-pong:
+		if got != "synthetic-ping" {
+			t.Fatalf("pong %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pong was not relayed")
+	}
+	_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	_ = c.Close()
+	<-done
+}
