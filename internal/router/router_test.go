@@ -250,3 +250,23 @@ func TestCanceledSourceAuthorizationDoesNotAffectConcurrentRequests(t *testing.T
 		}
 	}
 }
+
+func TestV1GroupAndDefaultRouteAreDistinct(t *testing.T) {
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}, "v1": {Subscriptions: []string{"b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	r := router.New(cfg, reg)
+	for _, tc := range []struct{ path, want string }{{"/v1/responses", "a"}, {"/v1/v1/responses", "b"}} {
+		route, code := r.Resolve("POST", tc.path)
+		if code != 0 {
+			t.Fatal(code)
+		}
+		s, code := route.Select(context.Background(), http.Header{})
+		if code != 0 {
+			t.Fatal(code)
+		}
+		h, _, _ := s.Authorization(context.Background())
+		if h.Get("Chatgpt-Account-Id") != tc.want {
+			t.Fatalf("%s selected %s", tc.path, h.Get("Chatgpt-Account-Id"))
+		}
+	}
+}

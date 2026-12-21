@@ -33,7 +33,7 @@ func New(cfg *config.Config, reg *subscription.Registry) *Router {
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	group := "default"
 	normalized := path
-	if !strings.HasPrefix(path, "/v1/") {
+	if strings.HasPrefix(path, "/v1/v1/") || !strings.HasPrefix(path, "/v1/") {
 		parts := strings.SplitN(strings.TrimPrefix(path, "/"), "/", 2)
 		if len(parts) != 2 {
 			return proxy.Route{}, http.StatusNotFound
