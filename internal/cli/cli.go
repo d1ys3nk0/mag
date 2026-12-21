@@ -9,35 +9,44 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/d1ys3nk0/stp/internal/buildinfo"
-	"github.com/d1ys3nk0/stp/internal/profile"
+	"github.com/d1ys3nk0/stp/internal/config"
 	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/provider/chatgpt"
+	"github.com/d1ys3nk0/stp/internal/subscription"
 )
 
 const usage = `Usage:
-  stp add NAME -p chatgpt
-  stp auth NAME (--web | --device | --file PATH)
-  stp status NAME [--json]
-  stp list [--json]
-  stp del NAME
-  stp run NAME [--host 127.0.0.1] [--port 8080] [--require-api-key]
-  stp version
-
-Client authentication is off by default. --require-api-key reads STP_API_KEY.`
-
-var providers = map[string]func(provider.Store) provider.Client{
-	"chatgpt": func(s provider.Store) provider.Client { return chatgpt.New(s) },
-}
-
-func isHelp(arg string) bool { return arg == "-h" || arg == "--help" }
+  stp [--config PATH] run
+  stp [--config PATH] validate
+  stp [--config PATH] auth NAME (--web | --device | --file PATH)
+  stp [--config PATH] logout NAME
+  stp [--config PATH] status [NAME] [--json]
+  stp version`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
-	if len(args) == 0 || args[0] == "help" || isHelp(args[0]) || (len(args) == 2 && isHelp(args[1])) {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	}
+	configPath := os.Getenv("STP_CONFIG")
+	if configPath == "" {
+		configPath = "./config.yaml"
+	}
+	if args[0] == "--config" {
+		if len(args) < 2 {
+			return errors.New("--config requires a path")
+		}
+		configPath = args[1]
+		args = args[2:]
+	} else if len(args) > 0 && len(args[0]) > 9 && args[0][:9] == "--config=" {
+		configPath = args[0][9:]
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return errors.New("missing command, see stp --help")
 	}
 	cmd, args := args[0], args[1:]
 	if cmd == "version" || cmd == "--version" {
@@ -47,98 +56,68 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		_, err := fmt.Fprintln(out, buildinfo.String())
 		return err
 	}
-	var name string
-	switch cmd {
-	case "add", "auth", "status", "del", "run":
-		if len(args) == 0 {
-			return fmt.Errorf("%s requires a profile name", cmd)
-		}
-		name, args = args[0], args[1:]
-	case "list":
-	default:
+	if cmd == "add" || cmd == "del" || cmd == "list" {
+		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
+	}
+	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" {
 		return errors.New("unknown command, see stp --help")
+	}
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		_, err := fmt.Fprintln(out, usage)
+		return err
+	}
+	var name string
+	if (cmd == "auth" || cmd == "logout" || cmd == "status") && len(args) > 0 && args[0] != "--json" {
+		name, args = args[0], args[1:]
+	}
+	if (cmd == "auth" || cmd == "logout") && name == "" {
+		return fmt.Errorf("%s requires a subscription name", cmd)
 	}
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	var asJSON, web, device bool
-	var kind, file string
-	var opts serverOptions
-	switch cmd {
-	case "add":
-		flags.StringVar(&kind, "p", "", "provider")
-		flags.StringVar(&kind, "provider", "", "provider")
-	case "auth":
-		flags.BoolVar(&web, "web", false, "browser login")
-		flags.BoolVar(&device, "device", false, "device login")
-		flags.StringVar(&file, "file", "", "Codex auth file")
-	case "status", "list":
-		flags.BoolVar(&asJSON, "json", false, "JSON output")
-	case "run":
-		flags.StringVar(&opts.host, "host", "127.0.0.1", "listen address")
-		flags.IntVar(&opts.port, "port", 8080, "listen port")
-		flags.BoolVar(&opts.requireKey, "require-api-key", false, "require STP_API_KEY")
+	var web, device, asJSON bool
+	var file string
+	if cmd == "auth" {
+		flags.BoolVar(&web, "web", false, "")
+		flags.BoolVar(&device, "device", false, "")
+		flags.StringVar(&file, "file", "", "")
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		_, err = fmt.Fprintln(out, usage)
-		return err
-	} else if err != nil || flags.NArg() != 0 {
+	if cmd == "status" {
+		flags.BoolVar(&asJSON, "json", false, "")
+	}
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		if cmd == "run" {
+			return errors.New("run no longer accepts a name or listener flags; configure groups and server in the config file")
+		}
 		return fmt.Errorf("invalid arguments for %s, see stp --help", cmd)
 	}
-	if cmd == "run" {
-		if err := opts.validate(); err != nil {
-			return err
-		}
-	}
-	m, err := profile.Open()
-	if err != nil {
-		return err
-	}
-	switch cmd {
-	case "add":
-		if providers[kind] == nil {
-			return errors.New("specify a supported provider with -p chatgpt")
-		}
-		return m.Add(name, kind)
-	case "del":
-		return m.Delete(name)
-	case "list":
-		entries, err := m.List()
+	if cmd == "logout" {
+		m, err := subscription.Open()
 		if err != nil {
 			return err
 		}
-		if entries == nil {
-			entries = []profile.Info{}
-		}
-		if asJSON {
-			return json.NewEncoder(out).Encode(entries)
-		}
-		for _, entry := range entries {
-			fmt.Fprintf(out, "%s\t%s\t%s\n", entry.Name, entry.Provider, authLabel(entry.Authenticated))
-		}
-		return nil
+		return m.Delete(name)
 	}
-	p, err := m.Acquire(name)
-	busy := errors.Is(err, profile.ErrBusy)
-	if busy && cmd == "status" {
-		p, err = m.Read(name)
-	}
-	if errors.Is(err, profile.ErrBusy) {
-		return fmt.Errorf("stop the active process for %q first: %w", name, err)
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("profile %q does not exist", name)
-	}
+	cfg, err := config.Load(configPath)
 	if err != nil {
-		return fmt.Errorf("open profile %q: %w", name, err)
+		return err
 	}
-	defer p.Close()
-	factory := providers[p.Provider]
-	if factory == nil {
-		return errors.New("unsupported profile provider")
+	if cmd == "validate" {
+		_, err = fmt.Fprintln(out, "Configuration is valid")
+		return err
 	}
-	client := factory(p)
-	switch cmd {
-	case "auth":
+	m, err := subscription.Open()
+	if err != nil {
+		return err
+	}
+	if cmd == "run" {
+		return runServer(ctx, m, cfg, diagnostics)
+	}
+	if cmd == "auth" {
+		sub, ok := cfg.Subscriptions[name]
+		if !ok {
+			return fmt.Errorf("subscription %q is not configured", name)
+		}
 		method := ""
 		switch {
 		case web && !device && file == "":
@@ -150,73 +129,154 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		default:
 			return errors.New("choose exactly one of --web, --device or --file PATH")
 		}
+		s, err := m.Acquire(name, sub.Provider)
+		if err != nil {
+			return err
+		}
+		defer s.Close()
 		if method == "file" {
 			fmt.Fprintln(diagnostics, "Importing a copy. Avoid refreshing the same session in another client.")
 		}
-		return client.Login(ctx, method, file)
-	case "status":
-		result := report{Name: name, Provider: p.Provider}
-		if _, err := p.Load(); err == nil {
+		return s.Client.Login(ctx, method, file)
+	}
+	return showStatus(ctx, m, cfg, name, asJSON, out)
+}
+
+type subscriptionReport struct {
+	Name     string           `json:"name"`
+	Provider string           `json:"provider"`
+	Ready    bool             `json:"ready"`
+	Error    string           `json:"error,omitempty"`
+	Usage    *provider.Status `json:"usage,omitempty"`
+}
+type groupReport struct {
+	Name               string `json:"name"`
+	Ready              bool   `json:"ready"`
+	Strategy           string `json:"strategy"`
+	Models             any    `json:"models"`
+	Subscriptions      int    `json:"subscriptions"`
+	ReadySubscriptions int    `json:"ready_subscriptions"`
+	ModelCount         int    `json:"model_count"`
+}
+type statusReport struct {
+	Subscriptions []subscriptionReport `json:"subscriptions"`
+	Groups        []groupReport        `json:"groups"`
+}
+
+func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config, name string, asJSON bool, out io.Writer) error {
+	if name != "" {
+		if _, ok := cfg.Subscriptions[name]; !ok {
+			return fmt.Errorf("subscription %q is not configured", name)
+		}
+	}
+	result := statusReport{Subscriptions: []subscriptionReport{}, Groups: []groupReport{}}
+	ready := map[string]bool{}
+	names := make([]string, 0, len(cfg.Subscriptions))
+	for n := range cfg.Subscriptions {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		sub := cfg.Subscriptions[n]
+		r := subscriptionReport{Name: n, Provider: sub.Provider}
+		s, err := m.Acquire(n, sub.Provider)
+		busy := errors.Is(err, subscription.ErrBusy)
+		if busy {
+			s, err = m.Read(n, sub.Provider)
+		}
+		if err == nil {
+			var usage provider.Status
 			if busy {
-				result.Status, err = client.ReadStatus(ctx)
+				usage, err = s.Client.ReadStatus(ctx)
 			} else {
-				result.Status, err = client.Status(ctx)
+				usage, err = s.Client.Status(ctx)
 			}
-			if err != nil {
-				return err
+			_ = s.Close()
+			if err == nil {
+				r.Ready = true
+				r.Usage = &usage
+				ready[n] = true
 			}
-			result.Authenticated = true
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
 		}
-		return result.print(out, asJSON)
-	default:
-		return serve(ctx, client, opts, diagnostics)
+		if err != nil {
+			r.Error = err.Error()
+		}
+		if name == "" || n == name {
+			result.Subscriptions = append(result.Subscriptions, r)
+		}
 	}
-}
-
-type report struct {
-	Name          string `json:"name"`
-	Provider      string `json:"provider"`
-	Authenticated bool   `json:"authenticated"`
-	provider.Status
-}
-
-func authLabel(ok bool) string {
-	if ok {
-		return "credentials stored"
+	groups := make([]string, 0, len(cfg.Groups))
+	for n := range cfg.Groups {
+		groups = append(groups, n)
 	}
-	return "not authenticated"
-}
-
-func (r report) print(out io.Writer, asJSON bool) error {
+	sort.Strings(groups)
+	for _, n := range groups {
+		g := cfg.Groups[n]
+		if name != "" {
+			found := false
+			for _, s := range g.Subscriptions {
+				if s == name {
+					found = true
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		r := groupReport{Name: n, Strategy: g.Strategy, Models: g.Models, Subscriptions: len(g.Subscriptions)}
+		if g.Models == nil {
+			r.Models = "all"
+		} else {
+			r.ModelCount = len(g.Models.Only) + len(g.Models.Deny)
+		}
+		for _, s := range g.Subscriptions {
+			if ready[s] {
+				r.ReadySubscriptions++
+			}
+		}
+		r.Ready = r.ReadySubscriptions > 0
+		result.Groups = append(result.Groups, r)
+	}
 	if asJSON {
-		return json.NewEncoder(out).Encode(r)
+		return json.NewEncoder(out).Encode(result)
 	}
-	fmt.Fprintf(out, "Profile: %s\nProvider: %s\n", r.Name, r.Provider)
-	if !r.Authenticated {
-		_, err := fmt.Fprintln(out, "Authentication: not authenticated")
-		return err
-	}
-	fmt.Fprintln(out, "Authentication: valid")
-	if r.Account != "" {
-		fmt.Fprintln(out, "Account:", r.Account)
-	}
-	if r.Plan != "" {
-		fmt.Fprintln(out, "Subscription:", r.Plan)
-	}
-	if r.Credits != "" {
-		fmt.Fprintln(out, "Credits:", r.Credits)
-	}
-	if len(r.Windows) == 0 {
-		fmt.Fprintln(out, "Limits unavailable")
-	}
-	for _, w := range r.Windows {
-		fmt.Fprintf(out, "%s: %.1f%% used", w.Name, w.UsedPercent)
-		if !w.ResetsAt.IsZero() {
-			fmt.Fprint(out, ", resets ", w.ResetsAt.Local().Format(time.RFC3339))
+	for _, s := range result.Subscriptions {
+		fmt.Fprintf(out, "Subscription %s (%s): ", s.Name, s.Provider)
+		if s.Ready {
+			fmt.Fprintln(out, "ready")
+			if s.Usage != nil {
+				if s.Usage.Account != "" {
+					fmt.Fprintln(out, "  Account:", s.Usage.Account)
+				}
+				if s.Usage.Credits != "" {
+					fmt.Fprintln(out, "  Credits:", s.Usage.Credits)
+				}
+				if s.Usage.Plan != "" {
+					fmt.Fprintln(out, "  Plan:", s.Usage.Plan)
+				}
+				for _, w := range s.Usage.Windows {
+					fmt.Fprintf(out, "  %s: %.1f%% used", w.Name, w.UsedPercent)
+					if !w.ResetsAt.IsZero() {
+						fmt.Fprint(out, ", resets ", w.ResetsAt.Local().Format(time.RFC3339))
+					}
+					fmt.Fprintln(out)
+				}
+			}
+		} else {
+			fmt.Fprintln(out, s.Error)
 		}
-		fmt.Fprintln(out)
+	}
+	for _, g := range result.Groups {
+		rule := "all"
+		models := cfg.Groups[g.Name].Models
+		if models != nil {
+			if len(models.Only) > 0 {
+				rule = fmt.Sprintf("only (%d)", len(models.Only))
+			} else {
+				rule = fmt.Sprintf("deny (%d)", len(models.Deny))
+			}
+		}
+		fmt.Fprintf(out, "Group %s: %d/%d ready, strategy %s, models %s\n", g.Name, g.ReadySubscriptions, g.Subscriptions, g.Strategy, rule)
 	}
 	return nil
 }
