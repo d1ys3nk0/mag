@@ -38,7 +38,7 @@ func TestCodexClient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			received := make(chan string, 128)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				received <- r.Method + " " + r.URL.Path
+				received <- fmt.Sprintf("%s %s thread-id=%t session-id=%t", r.Method, r.URL.Path, r.Header.Get("thread-id") != "", r.Header.Get("session-id") != "")
 				if r.Header.Get("Authorization") != "Bearer upstream" {
 					t.Error("incorrect upstream auth")
 				}
@@ -61,7 +61,10 @@ func TestCodexClient(t *testing.T) {
 			if withKey {
 				key = "synthetic-local-key"
 			}
-			server := httptest.NewServer(proxy.New(source{u}, key))
+			server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+				target, code := (source{u}).Target(method, path)
+				return proxy.Route{Path: path, Target: target, Models: allowedModel("gpt-5.3-codex"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{u}, 0 }}, code
+			}, key))
 			defer server.Close()
 			home := t.TempDir()
 			config := fmt.Sprintf("model_provider = \"stp\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.stp]\nname = \"STP\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/v1")
@@ -90,7 +93,7 @@ func TestCodexClient(t *testing.T) {
 				routes = append(routes, route)
 				t.Log("upstream", route)
 			}
-			if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && (len(routes) != 1 || routes[0] != "GET /responses") {
+			if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && (len(routes) != 1 || !strings.HasPrefix(routes[0], "GET /responses ")) {
 				t.Fatalf("expected one successful WebSocket upgrade and no fallback, got %v", routes)
 			}
 		})

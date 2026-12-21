@@ -24,14 +24,31 @@ type Source interface {
 }
 
 type handler struct {
-	source    Source
+	resolve   Resolve
 	key       string
 	transport *http.Transport
 }
 
 // New creates a proxy. A non-empty key requires incoming bearer authentication.
 func New(source Source, key string) http.Handler {
-	return &handler{source: source, key: key, transport: &http.Transport{
+	return NewRouter(func(method, path string) (Route, int) {
+		target, status := source.Target(method, path)
+		return Route{Path: path, Target: target, Select: func(context.Context, http.Header) (Source, int) { return source, 0 }}, status
+	}, key)
+}
+
+// Route describes a validated route and its subscription selection.
+type Route struct {
+	Path   string
+	Target *url.URL
+	Models interface{ Allows(string) bool }
+	Select func(context.Context, http.Header) (Source, int)
+}
+type Resolve func(method, path string) (Route, int)
+
+// NewRouter creates a proxy with dynamic routing.
+func NewRouter(resolve Resolve, key string) http.Handler {
+	return &handler{resolve: resolve, key: key, transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -57,20 +74,40 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stp: invalid query", http.StatusBadRequest)
 		return
 	}
-	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || r.URL.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
-		http.Error(w, "stp: unsupported upgrade", http.StatusBadRequest)
-		return
-	}
-	target, code := h.source.Target(r.Method, r.URL.Path)
+	route, code := h.resolve(r.Method, r.URL.Path)
 	if code != 0 {
 		http.Error(w, http.StatusText(code), code)
 		return
 	}
+	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || route.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
+		http.Error(w, "stp: unsupported upgrade", http.StatusBadRequest)
+		return
+	}
+	target := route.Target
 	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		http.Error(w, "stp: invalid provider destination", http.StatusBadGateway)
 		return
 	}
-	auth, generation, err := h.source.Authorization(r.Context())
+	if route.Models != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
+		if status := inspectRequest(r, route.Models); status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+	}
+	if route.Select == nil {
+		http.Error(w, "stp: invalid route", http.StatusBadGateway)
+		return
+	}
+	source, status := route.Select(r.Context(), r.Header.Clone())
+	if status != 0 {
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	if source == nil {
+		http.Error(w, "stp: invalid source", http.StatusBadGateway)
+		return
+	}
+	auth, generation, err := source.Authorization(r.Context())
 	if err != nil {
 		http.Error(w, "stp: authorization unavailable", http.StatusServiceUnavailable)
 		return
@@ -84,6 +121,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "stp: conflicting account", http.StatusBadRequest)
 			return
 		}
+	}
+	if route.Models != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models)
+		return
 	}
 	p := &httputil.ReverseProxy{
 		Transport:     h.transport,
@@ -116,7 +157,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				response.Body = &filteredTrailers{ReadCloser: response.Body, trailer: response.Trailer}
 			}
 			if response.StatusCode == http.StatusUnauthorized {
-				h.source.Invalidate(generation)
+				source.Invalidate(generation)
 			}
 			return nil
 		},
