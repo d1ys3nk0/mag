@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +62,9 @@ type Client struct {
 	forceRefresh bool
 	retryAfter   time.Time
 	retryError   error
+	retryCount   int
+	nextRefresh  time.Time
+	wake         chan struct{}
 }
 
 var _ provider.Client = (*Client)(nil)
@@ -73,6 +78,7 @@ func New(store provider.Store) *Client {
 		tokenURL: tokenIssuer + "/oauth/token",
 		usageURL: usageEndpoint,
 		gate:     make(chan struct{}, 1),
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -130,7 +136,7 @@ func (c *Client) authorize(ctx context.Context) (credentials, uint64, error) {
 		return credentials{}, 0, err
 	}
 	defer c.release()
-	if err := c.ensureCurrent(ctx); err != nil {
+	if err := c.ensureCurrent(ctx, false); err != nil {
 		return credentials{}, 0, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -139,7 +145,7 @@ func (c *Client) authorize(ctx context.Context) (credentials, uint64, error) {
 	return *c.current, c.generation, nil
 }
 
-func (c *Client) ensureCurrent(ctx context.Context) error {
+func (c *Client) ensureCurrent(ctx context.Context, proactive bool) error {
 	if c.current == nil {
 		raw, err := c.store.Load()
 		if errors.Is(err, os.ErrNotExist) {
@@ -154,9 +160,14 @@ func (c *Client) ensureCurrent(ctx context.Context) error {
 		}
 		c.current = &state
 		c.generation++
+		c.schedule(false)
 	}
 	if c.pending != nil {
+		if time.Now().Before(c.retryAfter) {
+			return c.retryError
+		}
 		if err := c.publish(*c.pending); err != nil {
+			c.deferRetry(err, 0)
 			return err
 		}
 	}
@@ -167,7 +178,7 @@ func (c *Client) ensureCurrent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !c.forceRefresh && time.Until(time.Unix(claims.Expires, 0)) > time.Minute {
+	if !proactive && !c.forceRefresh && time.Until(time.Unix(claims.Expires, 0)) > time.Minute {
 		return nil
 	}
 	if time.Now().Before(c.retryAfter) {
@@ -184,17 +195,26 @@ func (c *Client) ensureCurrent(ctx context.Context) error {
 		// Record permanent grant errors so a restart never retries a revoked token.
 		c.pending = &credentials{Revoked: true}
 		if saveErr := c.publish(*c.pending); saveErr != nil {
+			c.deferRetry(saveErr, 0)
 			return saveErr
 		}
 		return err
 	}
 	if err != nil {
-		c.retryAfter = time.Now().Add(5 * time.Second)
-		c.retryError = err
+		var rate *retryableError
+		var delay time.Duration
+		if errors.As(err, &rate) {
+			delay = rate.delay
+		}
+		c.deferRetry(err, delay)
 		return err
 	}
 	c.pending = &next
-	return c.publish(next)
+	if err := c.publish(next); err != nil {
+		c.deferRetry(err, 0)
+		return err
+	}
+	return nil
 }
 
 // publish persists a rotation before exposing the new token to callers.
@@ -212,6 +232,9 @@ func (c *Client) publish(next credentials) error {
 	c.forceRefresh = false
 	c.retryAfter = time.Time{}
 	c.retryError = nil
+	c.retryCount = 0
+	c.schedule(true)
+	c.signal()
 	return nil
 }
 
@@ -220,6 +243,7 @@ func (c *Client) Invalidate(generation uint64) {
 	defer c.release()
 	if c.generation == generation {
 		c.forceRefresh = true
+		c.signal()
 	}
 }
 
@@ -301,7 +325,11 @@ func (c *Client) refresh(ctx context.Context, state credentials) (credentials, e
 		if response.StatusCode == http.StatusUnauthorized || isPermanentGrantError(response.Body) {
 			return state, errReauthenticate
 		}
-		return state, fmt.Errorf("ChatGPT token refresh failed (HTTP %d)", response.StatusCode)
+		err := fmt.Errorf("ChatGPT token refresh failed (HTTP %d)", response.StatusCode)
+		if response.StatusCode == http.StatusTooManyRequests {
+			return state, &retryableError{err: err, delay: parseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
+		}
+		return state, err
 	}
 	var rotation struct {
 		AccessToken  string `json:"access_token"`
@@ -347,4 +375,76 @@ func isPermanentGrantError(body io.Reader) bool {
 	default:
 		return false
 	}
+}
+
+type retryableError struct {
+	err   error
+	delay time.Duration
+}
+
+func (e *retryableError) Error() string { return e.err.Error() }
+func (e *retryableError) Unwrap() error { return e.err }
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil && when.After(now) {
+		return when.Sub(now)
+	}
+	return 0
+}
+func (c *Client) signal() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+func (c *Client) schedule(issued bool) {
+	if c.current == nil || c.current.Revoked {
+		c.nextRefresh = time.Time{}
+		return
+	}
+	claims, err := readClaims(c.current.AccessToken)
+	if err != nil {
+		c.nextRefresh = time.Time{}
+		return
+	}
+	now := time.Now()
+	expiry := time.Unix(claims.Expires, 0)
+	lead := 5*time.Minute + time.Duration(rand.Int64N(int64(30*time.Second)+1))
+	if issued && expiry.Sub(now)/2 < lead {
+		lead = expiry.Sub(now) / 2
+	}
+	c.nextRefresh = expiry.Add(-lead)
+}
+func (c *Client) deferRetry(err error, minimum time.Duration) {
+	delay := 5 * time.Second
+	for i := 0; i < c.retryCount && delay < 5*time.Minute; i++ {
+		delay *= 2
+		if delay > 5*time.Minute {
+			delay = 5 * time.Minute
+		}
+	}
+	c.retryCount++
+	// Add bounded jitter while preserving the upper bound.
+	if delay < 5*time.Minute {
+		delay += time.Duration(rand.Int64N(int64(delay/5) + 1))
+		if delay > 5*time.Minute {
+			delay = 5 * time.Minute
+		}
+	}
+	if c.current != nil && !c.current.Revoked {
+		if claims, e := readClaims(c.current.AccessToken); e == nil {
+			remaining := time.Until(time.Unix(claims.Expires, 0))
+			if remaining > 0 && delay > remaining/2 {
+				delay = remaining / 2
+			}
+		}
+	}
+	if minimum > delay {
+		delay = minimum
+	}
+	c.retryAfter = time.Now().Add(delay)
+	c.retryError = err
+	c.signal()
 }
