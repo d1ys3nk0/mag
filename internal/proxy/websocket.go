@@ -33,6 +33,9 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	if err != nil {
 		if response != nil {
 			defer response.Body.Close()
+			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+				notifyUnavailable(source)
+			}
 			if response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
@@ -47,6 +50,10 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			_, _ = io.Copy(w, response.Body)
 			return
 		}
+		if r.Context().Err() != nil {
+			return
+		}
+		notifyUnavailable(source)
 		http.Error(w, "stp: upstream unavailable", http.StatusBadGateway)
 		return
 	}

@@ -159,12 +159,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
+			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+				notifyUnavailable(source)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
 			}
+			notifyUnavailable(source)
 			var timeout net.Error
 			if errors.As(err, &timeout) && timeout.Timeout() {
 				http.Error(w, "stp: upstream timeout", http.StatusGatewayTimeout)
@@ -202,4 +206,11 @@ func (b *filteredTrailers) Close() error {
 	err := b.ReadCloser.Close()
 	b.trailer.Del("Set-Cookie")
 	return err
+}
+
+// notifyUnavailable lets a router avoid an unhealthy source on later requests.
+func notifyUnavailable(source Source) {
+	if observer, ok := source.(interface{ Unavailable() }); ok {
+		observer.Unavailable()
+	}
 }
