@@ -2,12 +2,17 @@
 package subscription
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"github.com/d1ys3nk0/stp/internal/config"
+	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/stp/internal/provider/chatgpt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"sync"
 	"syscall"
 
 	"github.com/d1ys3nk0/stp/internal/credential"
@@ -17,17 +22,17 @@ var ErrBusy = errors.New("subscription is in use")
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 type Manager struct {
-	root      string
-	providers map[string]string
+	root string
 }
 type Subscription struct {
 	Provider string
+	Client   provider.Client
 	store    *credential.Store
 	lock     *os.File
 }
 
 // Open uses only the supplied configuration. Legacy profile metadata is ignored.
-func Open(providers map[string]string) (*Manager, error) {
+func Open() (*Manager, error) {
 	root := os.Getenv("STP_HOME")
 	if root == "" {
 		dir, err := os.UserConfigDir()
@@ -45,26 +50,23 @@ func Open(providers map[string]string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	copyProviders := make(map[string]string, len(providers))
-	for name, kind := range providers {
-		if !validName.MatchString(name) || kind == "" {
-			return nil, fmt.Errorf("invalid subscription %q", name)
-		}
-		copyProviders[name] = kind
-	}
-	return &Manager{root: root, providers: copyProviders}, nil
+	return &Manager{root: root}, nil
 }
 
 func (m *Manager) Root() string { return m.root }
-func (m *Manager) Read(name string) (*Subscription, error) {
-	kind, ok := m.providers[name]
-	if !ok {
-		return nil, os.ErrNotExist
+func (m *Manager) Read(name, kind string) (*Subscription, error) {
+	if !validName.MatchString(name) {
+		return nil, fmt.Errorf("invalid subscription %q", name)
 	}
-	return &Subscription{Provider: kind, store: credential.New(m.root, name)}, nil
+	if kind != "chatgpt" {
+		return nil, fmt.Errorf("unsupported provider %q", kind)
+	}
+	s := &Subscription{Provider: kind, store: credential.New(m.root, name)}
+	s.Client = chatgpt.New(s)
+	return s, nil
 }
-func (m *Manager) Acquire(name string) (*Subscription, error) {
-	s, err := m.Read(name)
+func (m *Manager) Acquire(name, kind string) (*Subscription, error) {
+	s, err := m.Read(name, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -83,25 +85,69 @@ func (m *Manager) Acquire(name string) (*Subscription, error) {
 	return s, nil
 }
 
-// AcquireAll locks all configured names in lexical order and releases on failure.
-func (m *Manager) AcquireAll() (map[string]*Subscription, error) {
-	names := make([]string, 0, len(m.providers))
-	for name := range m.providers {
+// Registry holds one locked client for each configured subscription.
+type Registry struct {
+	Subscriptions map[string]*Subscription
+	Root          string
+}
+
+func (r *Registry) Close() error {
+	var result error
+	for _, s := range r.Subscriptions {
+		result = errors.Join(result, s.Close())
+	}
+	return result
+}
+func (m *Manager) Delete(name string) error {
+	s, err := m.Acquire(name, "chatgpt")
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.Delete()
+}
+
+// Start acquires every lock before validating credentials with bounded concurrency.
+func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, error) {
+	names := make([]string, 0, len(cfg.Subscriptions))
+	for name := range cfg.Subscriptions {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	result := make(map[string]*Subscription, len(names))
+	r := &Registry{Subscriptions: make(map[string]*Subscription, len(names)), Root: m.root}
 	for _, name := range names {
-		s, err := m.Acquire(name)
+		s, err := m.Acquire(name, cfg.Subscriptions[name].Provider)
 		if err != nil {
-			for _, held := range result {
-				_ = held.Close()
-			}
+			_ = r.Close()
 			return nil, fmt.Errorf("acquire %q: %w", name, err)
 		}
-		result[name] = s
+		r.Subscriptions[name] = s
 	}
-	return result, nil
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	errs := make([]error, len(names))
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
+			if _, err := r.Subscriptions[name].Client.Status(ctx); err != nil {
+				errs[i] = fmt.Errorf("validate %q: %w", name, err)
+			}
+		}(i, name)
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
 }
 func (s *Subscription) Load() ([]byte, error) { return s.store.Load() }
 func (s *Subscription) Save(data []byte) error {

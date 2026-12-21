@@ -1,0 +1,197 @@
+// Package router selects subscriptions for configured groups.
+package router
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/d1ys3nk0/stp/internal/affinity"
+	"github.com/d1ys3nk0/stp/internal/config"
+	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/stp/internal/subscription"
+)
+
+type Router struct {
+	cfg      *config.Config
+	reg      *subscription.Registry
+	bindings *affinity.Store
+	mu       sync.Mutex
+	next     map[string]int
+	health   map[string]time.Time
+}
+
+func New(cfg *config.Config, reg *subscription.Registry) *Router {
+	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: map[string]int{}, health: map[string]time.Time{}}
+}
+func (r *Router) Resolve(method, path string) (proxy.Route, int) {
+	group := "default"
+	normalized := path
+	if !strings.HasPrefix(path, "/v1/") {
+		parts := strings.SplitN(strings.TrimPrefix(path, "/"), "/", 2)
+		if len(parts) != 2 {
+			return proxy.Route{}, http.StatusNotFound
+		}
+		group = parts[0]
+		normalized = "/" + parts[1]
+	}
+	g, ok := r.cfg.Groups[group]
+	if !ok || len(g.Subscriptions) == 0 {
+		return proxy.Route{}, http.StatusNotFound
+	}
+	first := r.reg.Subscriptions[g.Subscriptions[0]]
+	if first == nil || first.Client == nil {
+		return proxy.Route{}, http.StatusServiceUnavailable
+	}
+	target, code := first.Client.Target(method, normalized)
+	if code != 0 {
+		return proxy.Route{}, code
+	}
+	route := proxy.Route{Path: normalized, Target: target, Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
+		return r.selectSource(ctx, group, g, normalized, h)
+	}}
+	if g.Models != nil {
+		route.Models = g.Models
+	}
+	return route, 0
+}
+func (r *Router) selectSource(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := ""
+	if path != "/v1/models" {
+		for _, name := range []string{"thread-id", "session-id"} {
+			values := h.Values(name)
+			if len(values) > 1 {
+				return nil, http.StatusBadRequest
+			}
+			if len(values) == 1 && values[0] != "" {
+				id = values[0]
+				break
+			}
+		}
+		if id == "" && len(g.Subscriptions) > 1 {
+			return nil, http.StatusBadRequest
+		}
+	}
+	if id != "" {
+		binding, found, err := r.bindings.Get(group, id)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable
+		}
+		if found {
+			return r.bound(ctx, g, binding)
+		}
+	}
+	start := 0
+	if path != "/v1/models" {
+		start = r.next[group] % len(g.Subscriptions)
+	}
+	for n := 0; n < len(g.Subscriptions); n++ {
+		index := (start + n) % len(g.Subscriptions)
+		name := g.Subscriptions[index]
+		s := r.reg.Subscriptions[name]
+		if s == nil || s.Client == nil || !r.available(ctx, name, s.Client) {
+			continue
+		}
+		headers, _, err := s.Client.Authorization(ctx)
+		if err != nil {
+			r.health[name] = time.Now().Add(5 * time.Second)
+			continue
+		}
+		account := headers.Get("Chatgpt-Account-Id")
+		if account == "" {
+			continue
+		}
+		if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != account) {
+			return nil, http.StatusBadRequest
+		}
+		if id != "" {
+			b := affinity.Binding{Subscription: name, Account: account}
+			if err := r.bindings.Put(group, id, b); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					b, _, err = r.bindings.Get(group, id)
+					if err == nil {
+						return r.bound(ctx, g, b)
+					}
+				}
+				return nil, http.StatusServiceUnavailable
+			}
+		}
+		if path != "/v1/models" {
+			r.next[group] = (index + 1) % len(g.Subscriptions)
+		}
+		return &source{Client: s.Client, router: r, name: name}, 0
+	}
+	return nil, http.StatusServiceUnavailable
+}
+func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) (proxy.Source, int) {
+	present := false
+	for _, name := range g.Subscriptions {
+		if name == b.Subscription {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return nil, http.StatusConflict
+	}
+	s := r.reg.Subscriptions[b.Subscription]
+	if s == nil || s.Client == nil {
+		return nil, http.StatusConflict
+	}
+	if !r.available(ctx, b.Subscription, s.Client) {
+		return nil, http.StatusServiceUnavailable
+	}
+	h, _, err := s.Client.Authorization(ctx)
+	if err != nil {
+		r.health[b.Subscription] = time.Now().Add(5 * time.Second)
+		return nil, http.StatusServiceUnavailable
+	}
+	if h.Get("Chatgpt-Account-Id") != b.Account {
+		return nil, http.StatusConflict
+	}
+	return &source{Client: s.Client, router: r, name: b.Subscription}, 0
+}
+func (r *Router) available(ctx context.Context, name string, c provider.Client) bool {
+	until, unhealthy := r.health[name]
+	if !unhealthy {
+		return true
+	}
+	if time.Now().Before(until) {
+		return false
+	}
+	if _, err := c.Status(ctx); err != nil {
+		r.health[name] = time.Now().Add(5 * time.Second)
+		return false
+	}
+	delete(r.health, name)
+	return true
+}
+
+type source struct {
+	provider.Client
+	router *Router
+	name   string
+}
+
+func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
+	h, g, err := s.Client.Authorization(ctx)
+	if err != nil {
+		s.router.mu.Lock()
+		s.router.health[s.name] = time.Now().Add(5 * time.Second)
+		s.router.mu.Unlock()
+	}
+	return h, g, err
+}
+func (s *source) Invalidate(g uint64) {
+	s.Client.Invalidate(g)
+	s.router.mu.Lock()
+	s.router.health[s.name] = time.Now().Add(5 * time.Second)
+	s.router.mu.Unlock()
+}
