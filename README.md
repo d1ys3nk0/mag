@@ -85,7 +85,9 @@ supports_websockets = true
 
 For the `pool` group in the example, use `base_url = "http://127.0.0.1:8080/pool/v1"`. Other group names use the same `/<group>/v1` form. Start STP before Codex.
 
-Multi-subscription groups require a `thread-id` or `session-id` header for inference requests. New identifiers are assigned round-robin among available subscriptions. STP persists the group and identifier binding in its state directory and reuses the same subscription and account across restarts. A bound subscription that is unavailable is not silently replaced. Removing it from the group or replacing its account can cause a conflict. The model catalog can be requested without an identifier. These guarantees depend on clients sending stable identifiers and on preserving the state directory. Bindings are local to the configured group, and separate groups can share subscriptions.
+Multi-subscription groups require a `thread-id` or `session-id` header for inference requests. STP assigns new conversations round-robin among available subscriptions and persists their bindings by group. When a request pairs a new identifier with an existing thread or standalone session binding, the new identifier can inherit that binding. Distinct threads sharing a session remain independently bound. A session-only request associated with multiple threads returns HTTP 409 because its binding is ambiguous. Pairing independently bound identifiers that disagree also returns 409.
+
+Bindings survive restart when the state directory is preserved. A bound subscription that is unavailable is not silently replaced. Removing it from the group or replacing its account can cause a conflict. Pre-release untyped affinity records cannot be safely reconciled with the current typed identifiers and also cause a conflict. The model catalog can be requested without an identifier. These guarantees depend on stable client identifiers and preserved state. Separate groups can share subscriptions.
 
 ## Docker Compose
 
