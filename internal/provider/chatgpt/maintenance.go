@@ -60,21 +60,21 @@ func (c *Client) MaintainCredentials(ctx context.Context, report func(provider.C
 			return
 		}
 		if revoked || errors.Is(err, errReauthenticate) {
-			emit("revoked", 0)
+			emit(provider.CredentialRevoked, 0)
 			return
 		}
 		if err != nil {
 			failed = true
-			emit("retry", delay)
+			emit(provider.CredentialRetry, delay)
 		} else if changed {
 			if failed {
-				emit("recovered", 0)
+				emit(provider.CredentialRecovered, 0)
 				failed = false
 			} else {
-				emit("refreshed", 0)
+				emit(provider.CredentialRefreshed, 0)
 			}
 		}
-		emit("scheduled", delay)
+		emit(provider.CredentialScheduled, delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
