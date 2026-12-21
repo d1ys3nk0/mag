@@ -50,6 +50,10 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	server := &http.Server{Handler: gate, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/v1\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
+	return serveUntilStopped(ctx, server, listener, gate, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
+}
+
+func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, stop func(), stopCredentials func()) error {
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
 	var serveErr error
@@ -57,9 +61,12 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	case serveErr = <-stopped:
 	case <-ctx.Done():
 	}
-	// Stop credential work as soon as serving ends, in parallel with HTTP shutdown.
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
 	stop()
-	reg.StopMaintenance()
+	credentialsDone := make(chan struct{})
+	go func() { stopCredentials(); close(credentialsDone) }()
 	shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if err := server.Shutdown(shutdown); err != nil {
@@ -68,10 +75,10 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			serveErr = err
 		}
 	}
-	gate.drain()
-	if errors.Is(serveErr, http.ErrServerClosed) {
-		return nil
+	if err := gate.drain(shutdown); err != nil && serveErr == nil {
+		serveErr = err
 	}
+	<-credentialsDone
 	return serveErr
 }
 
@@ -95,11 +102,18 @@ func (g *requestGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer g.active.Done()
 	g.handler.ServeHTTP(w, r)
 }
-func (g *requestGate) drain() {
+func (g *requestGate) drain(ctx context.Context) error {
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
-	g.active.Wait()
+	done := make(chan struct{})
+	go func() { g.active.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type credentialReporter struct {

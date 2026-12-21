@@ -18,12 +18,14 @@ import (
 )
 
 type Router struct {
-	cfg      *config.Config
-	reg      *subscription.Registry
-	bindings *affinity.Store
-	mu       sync.Mutex
-	next     *balancer.RoundRobin
-	health   map[string]time.Time
+	cfg                *config.Config
+	reg                *subscription.Registry
+	bindings           *affinity.Store
+	mu                 sync.Mutex
+	next               *balancer.RoundRobin
+	health             map[string]time.Time
+	credentialMu       sync.RWMutex
+	credentialsStopped bool
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
@@ -35,6 +37,29 @@ func (r *Router) Revoke(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.markFailure(name, provider.ErrReauthenticate)
+}
+
+// StopCredentials fences new request-driven operations and joins active ones.
+func (r *Router) StopCredentials() {
+	r.credentialMu.Lock()
+	r.credentialsStopped = true
+	r.credentialMu.Unlock()
+}
+func (r *Router) authorize(ctx context.Context, c provider.Client) (http.Header, uint64, error) {
+	r.credentialMu.RLock()
+	defer r.credentialMu.RUnlock()
+	if r.credentialsStopped {
+		return nil, 0, context.Canceled
+	}
+	return c.Authorization(ctx)
+}
+func (r *Router) status(ctx context.Context, c provider.Client) (provider.Status, error) {
+	r.credentialMu.RLock()
+	defer r.credentialMu.RUnlock()
+	if r.credentialsStopped {
+		return provider.Status{}, context.Canceled
+	}
+	return c.Status(ctx)
 }
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	group := "default"
@@ -140,7 +165,7 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 		if s == nil || s.Client == nil || !r.available(ctx, name, s.Client) {
 			continue
 		}
-		headers, _, err := s.Client.Authorization(ctx)
+		headers, _, err := r.authorize(ctx, s.Client)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, affinity.Binding{}, http.StatusServiceUnavailable
@@ -181,7 +206,7 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	if !r.available(ctx, b.Subscription, s.Client) {
 		return nil, http.StatusServiceUnavailable
 	}
-	h, _, err := s.Client.Authorization(ctx)
+	h, _, err := r.authorize(ctx, s.Client)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.markFailure(b.Subscription, err)
@@ -201,7 +226,7 @@ func (r *Router) available(ctx context.Context, name string, c provider.Client) 
 	if time.Now().Before(until) {
 		return false
 	}
-	if _, err := c.Status(ctx); err != nil {
+	if _, err := r.status(ctx, c); err != nil {
 		if ctx.Err() == nil {
 			r.markFailure(name, err)
 		}
@@ -231,7 +256,7 @@ type source struct {
 }
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
-	h, g, err := s.Client.Authorization(ctx)
+	h, g, err := s.router.authorize(ctx, s.Client)
 	if err != nil && ctx.Err() == nil {
 		s.router.mu.Lock()
 		if ctx.Err() == nil {
@@ -242,7 +267,11 @@ func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error)
 	return h, g, err
 }
 func (s *source) Invalidate(g uint64) {
-	s.Client.Invalidate(g)
+	s.router.credentialMu.RLock()
+	if !s.router.credentialsStopped {
+		s.Client.Invalidate(g)
+	}
+	s.router.credentialMu.RUnlock()
 	s.router.mu.Lock()
 	s.router.markFailure(s.name, nil)
 	s.router.mu.Unlock()

@@ -2,7 +2,9 @@ package proxy_test
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -164,4 +166,57 @@ func TestRestrictedWebSocketRelaysControlFrames(t *testing.T) {
 	_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	_ = c.Close()
 	<-done
+}
+
+func TestIdleWebSocketsStopOnServerContextCancellation(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprint(restricted), func(t *testing.T) {
+			upstreamClosed := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				defer close(upstreamClosed)
+				_, _, _ = c.ReadMessage()
+			}))
+			defer upstream.Close()
+			target, _ := url.Parse(upstream.URL)
+			var models interface{ Allows(string) bool }
+			if restricted {
+				models = allowedModel("allowed")
+			}
+			handler := proxy.NewRouter(func(string, string) (proxy.Route, int) {
+				return proxy.Route{Path: "/v1/responses", Target: target, Models: models, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+			}, "")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); handler.ServeHTTP(w, r) }))
+			server.Config.BaseContext = func(net.Listener) context.Context { return ctx }
+			server.Start()
+			defer server.Close()
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("handler did not stop")
+			}
+			select {
+			case <-upstreamClosed:
+			case <-time.After(time.Second):
+				t.Fatal("upstream did not close")
+			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			if _, _, err := c.ReadMessage(); err == nil {
+				t.Fatal("client connection remained open")
+			}
+		})
+	}
 }

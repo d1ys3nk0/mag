@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -67,6 +68,11 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		return
 	}
 	defer client.Close()
+	stopClose := context.AfterFunc(r.Context(), func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
+	defer stopClose()
 	client.SetReadLimit(maxPayload)
 	// Control writes are safe concurrently with the one data writer per connection.
 	relayControls := func(from, to *websocket.Conn) {

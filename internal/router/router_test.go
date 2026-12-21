@@ -431,3 +431,37 @@ func TestMaintenanceRevocationImmediatelyExcludesSubscription(t *testing.T) {
 		t.Fatalf("selected %v, %v", h, err)
 	}
 }
+
+type blockedCredential struct {
+	fake
+	entered, release chan struct{}
+}
+
+func (b *blockedCredential) Authorization(context.Context) (http.Header, uint64, error) {
+	close(b.entered)
+	<-b.release
+	return http.Header{"Chatgpt-Account-Id": {"a"}, "Authorization": {"Bearer synthetic"}}, 1, nil
+}
+func TestStopCredentialsWaitsForExchangeAndPreventsNewOnes(t *testing.T) {
+	c := &blockedCredential{fake: fake{"a"}, entered: make(chan struct{}), release: make(chan struct{})}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	r := router.New(cfg, reg)
+	route, _ := r.Resolve("GET", "/v1/models")
+	requestDone := make(chan struct{})
+	go func() { _, _ = route.Select(context.Background(), nil); close(requestDone) }()
+	<-c.entered
+	done := make(chan struct{})
+	go func() { r.StopCredentials(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("credential operation still active")
+	default:
+	}
+	close(c.release)
+	<-requestDone
+	<-done
+	if _, code := route.Select(context.Background(), nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("after stop: %d", code)
+	}
+}

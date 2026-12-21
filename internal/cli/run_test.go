@@ -2,8 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"github.com/d1ys3nk0/stp/internal/provider"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +42,7 @@ func TestHandlerDrainWaitsForActiveRequests(t *testing.T) {
 	gate := &requestGate{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release })}
 	go gate.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	<-entered
-	go func() { gate.drain(); close(done) }()
+	go func() { _ = gate.drain(context.Background()); close(done) }()
 	select {
 	case <-done:
 		t.Fatal("drain returned during request")
@@ -47,4 +50,38 @@ func TestHandlerDrainWaitsForActiveRequests(t *testing.T) {
 	}
 	close(release)
 	<-done
+}
+
+func TestHandlerDrainHonorsDeadline(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	gate := &requestGate{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release })}
+	go gate.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	defer close(release)
+	if err := gate.drain(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain: %v", err)
+	}
+}
+
+type failedListener struct{}
+
+func (failedListener) Accept() (net.Conn, error) { return nil, errors.New("synthetic accept failure") }
+func (failedListener) Close() error              { return nil }
+func (failedListener) Addr() net.Addr            { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func TestServeErrorCancelsServerWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan struct{})
+	gate := &requestGate{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
+	err := serveUntilStopped(ctx, &http.Server{Handler: gate}, failedListener{}, gate, func() { close(stopped) }, func() {})
+	if err == nil || !strings.Contains(err.Error(), "synthetic accept failure") {
+		t.Fatalf("serve: %v", err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("server work not canceled")
+	}
 }
