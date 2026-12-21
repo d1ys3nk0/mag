@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/stp/internal/affinity"
+	"github.com/d1ys3nk0/stp/internal/balancer"
 	"github.com/d1ys3nk0/stp/internal/config"
 	"github.com/d1ys3nk0/stp/internal/provider"
 	"github.com/d1ys3nk0/stp/internal/proxy"
@@ -22,12 +23,12 @@ type Router struct {
 	reg      *subscription.Registry
 	bindings *affinity.Store
 	mu       sync.Mutex
-	next     map[string]int
+	next     *balancer.RoundRobin
 	health   map[string]time.Time
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
-	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: map[string]int{}, health: map[string]time.Time{}}
+	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}}
 }
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	group := "default"
@@ -90,7 +91,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 	}
 	start := 0
 	if path != "/v1/models" {
-		start = r.next[group] % len(g.Subscriptions)
+		start = r.next.Start(group, len(g.Subscriptions))
 	}
 	for n := 0; n < len(g.Subscriptions); n++ {
 		index := (start + n) % len(g.Subscriptions)
@@ -124,7 +125,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			}
 		}
 		if path != "/v1/models" {
-			r.next[group] = (index + 1) % len(g.Subscriptions)
+			r.next.Selected(group, index, len(g.Subscriptions))
 		}
 		return &source{Client: s.Client, router: r, name: name}, 0
 	}
