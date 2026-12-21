@@ -3,11 +3,13 @@
 import base64
 import json
 import ssl
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 3600}).encode())
-access = "fake." + payload.decode().rstrip("=") + ".synthetic"
+def access_token(name, count, lifetime=3600):
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + lifetime}).encode())
+    return "fake." + payload.decode().rstrip("=") + f".synthetic-{name}-{count}"
 
 
 class Subscription(BaseHTTPRequestHandler):
@@ -23,20 +25,23 @@ class Subscription(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path == "/oauth/token":
             grant = json.loads(body).get("refresh_token", "")
-            for name in ("main", "second"):
-                count = self.server.rotations[name]
-                if grant == f"synthetic-{name}-{count}":
-                    count += 1
-                    self.server.rotations[name] = count
-                    token = f"{access}-{name}-{count}"
-                    self.server.tokens[name] = token
-                    self.reply({"access_token": token,
-                                "refresh_token": f"synthetic-{name}-{count}"})
-                    return
+            with self.server.lock:
+                for name in ("main", "second"):
+                    count = self.server.rotations[name]
+                    if grant == f"synthetic-{name}-{count}":
+                        count += 1
+                        self.server.rotations[name] = count
+                        token = access_token(name, count)
+                        self.server.tokens[name] = token
+                        self.reply({"access_token": token,
+                                    "refresh_token": f"synthetic-{name}-{count}"})
+                        return
             self.send_error(401)
             return
         account = self.authorized()
         if account and self.path in ("/backend-api/codex/responses", "/backend-api/codex/responses/compact"):
+            with self.server.lock:
+                self.server.inference += 1
             self.reply({"account": account})
         elif account:
             self.send_error(404)
@@ -49,6 +54,21 @@ class Subscription(BaseHTTPRequestHandler):
         return account
 
     def do_GET(self):
+        if self.path == "/control/seed":
+            with self.server.lock:
+                sessions = {}
+                for name, count in self.server.rotations.items():
+                    token = access_token(name, count, 150)
+                    self.server.tokens[name] = token
+                    sessions[name] = {"tokens": {"account_id": name, "access_token": token,
+                                                 "refresh_token": f"synthetic-{name}-{count}"}}
+                self.reply(sessions)
+            return
+        if self.path == "/control/counts":
+            with self.server.lock:
+                self.reply({"rotations": dict(self.server.rotations),
+                            "usage": self.server.usage, "inference": self.server.inference})
+            return
         if self.path == "/control/expire":
             self.server.tokens = {"main": "expired", "second": "expired"}
             self.reply({"expired": True})
@@ -57,6 +77,8 @@ class Subscription(BaseHTTPRequestHandler):
         if not account:
             return
         if self.path == "/backend-api/wham/usage":
+            with self.server.lock:
+                self.server.usage += 1
             self.reply({"account_id": account, "plan_type": "plus"})
         elif self.path == "/backend-api/codex/models":
             self.reply({"models": []})
@@ -67,6 +89,9 @@ class Subscription(BaseHTTPRequestHandler):
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain("/cert.pem", "/key.pem")
 with ThreadingHTTPServer(("", 443), Subscription) as server:
+    server.lock = threading.Lock()
+    server.usage = 0
+    server.inference = 0
     server.rotations = {"main": 0, "second": 0}
     server.tokens = {"main": "expired", "second": "expired"}
     server.socket = context.wrap_socket(server.socket, server_side=True)

@@ -68,6 +68,10 @@ The old `add`, `del`, `list`, positional `run NAME` and listener flags are remov
 
 File import leaves the source unchanged. Import a session you control and stop other clients from refreshing the same session. Two independent applications rotating one refresh token can invalidate each other. Device and browser login invoke `codex login` in an isolated temporary home. API-key-only files and FedRAMP workspaces are unsupported.
 
+While `stp run` is active, it renews subscription credentials in the background, including when no inference requests arrive. A token with two to three minutes remaining at startup is renewed promptly after the listener starts. Renewal is planned five minutes before expiry with up to 30 seconds of jitter. For newly issued short-lived tokens, the lead is capped at half their remaining lifetime. Requests still trigger renewal when a token has at most one minute remaining. Transient renewal failures retry with backoff from five seconds up to five minutes and honor the provider's `Retry-After` guidance. Renewal cannot recover revoked or invalid credentials. Stop STP and sign in again for the affected subscription when that happens.
+
+Keep the state directory writable and persistent so rotated credentials survive restarts. Background renewal runs only while STP is running and depends on provider availability. Long outages, stale backups, revoked sessions or another client rotating the same session can require a new login. Separate groups sharing a subscription use the same credentials.
+
 ## Connect Codex
 
 For the `default` group, set the following in the Codex configuration, usually `~/.codex/config.toml`. Keep the top-level setting above tables and choose a model available to the subscription.

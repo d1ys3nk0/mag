@@ -102,6 +102,17 @@ if compose run --rm -T stp >"$tmp/error" 2>&1; then echo 'invalid subscription a
 grep -q 'second' "$tmp/error"
 compose run --rm -T -v "$tmp/second.json:/auth.json:ro" stp auth second --file /auth.json
 
+# Seed valid credentials with 150 seconds remaining before starting the listener.
+compose exec -T upstream python - <<'PY_SEED' > "$tmp/sessions.json"
+import ssl, urllib.request
+with urllib.request.urlopen("https://chatgpt.com/control/seed", context=ssl._create_unverified_context()) as response:
+    print(response.read().decode())
+PY_SEED
+for name in main second; do
+    python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))[sys.argv[2]], sys.stdout)' "$tmp/sessions.json" "$name" > "$tmp/$name.json"
+    compose run --rm -T -v "$tmp/$name.json:/auth.json:ro" stp auth "$name" --file /auth.json
+done
+
 start() {
     compose up -d --force-recreate stp
     compose exec -T upstream python - <<'PY'
@@ -116,7 +127,52 @@ else:
     raise SystemExit("STP did not start")
 PY
 }
+compose exec -T upstream python - <<'PY_BEFORE'
+import json, ssl, urllib.request
+with urllib.request.urlopen("https://chatgpt.com/control/counts", context=ssl._create_unverified_context()) as response:
+    counts = json.load(response)
+with open("/tmp/stp-before-rotations", "w", encoding="utf-8") as saved:
+    json.dump(counts["rotations"], saved)
+PY_BEFORE
 start
+# Startup tokens have 150 seconds remaining. Renewal must happen
+# without inference or additional usage requests, including shared groups.
+compose exec -T upstream python - <<'PY_IDLE'
+import json, ssl, time, urllib.request
+
+context = ssl._create_unverified_context()
+def counts():
+    with urllib.request.urlopen("https://chatgpt.com/control/counts", context=context) as response:
+        return json.load(response)
+
+initial = counts()
+assert initial["inference"] == 0, initial
+with open("/tmp/stp-before-rotations", encoding="utf-8") as saved:
+    expected = {name: count + 1 for name, count in json.load(saved).items()}
+limit = time.monotonic() + 40
+while time.monotonic() < limit:
+    current = counts()
+    assert current["inference"] == 0 and current["usage"] == initial["usage"], current
+    if current["rotations"] == expected:
+        break
+    time.sleep(0.25)
+else:
+    raise SystemExit(f"idle renewal did not rotate both subscriptions: {current}")
+open("/tmp/stp-idle-rotations", "w", encoding="utf-8").write(json.dumps(current["rotations"]))
+print("Idle renewal rotated both subscriptions without inference or extra usage:", current)
+PY_IDLE
+# Recreate STP while retaining its state. Startup must use the rotated tokens.
+compose stop stp
+start
+compose exec -T upstream python - <<'PY_RESTART'
+import json, ssl, urllib.request
+with urllib.request.urlopen("https://chatgpt.com/control/counts", context=ssl._create_unverified_context()) as response:
+    current = json.load(response)
+with open("/tmp/stp-idle-rotations", encoding="utf-8") as saved:
+    assert current["rotations"] == json.load(saved), current
+assert current["inference"] == 0, current
+print("Recreated STP accepted persisted rotated credentials:", current)
+PY_RESTART
 if compose run --rm -T stp logout main >"$tmp/error" 2>&1; then echo 'active credential was unlocked' >&2; exit 1; fi
 grep -q 'in use' "$tmp/error"
 compose exec -T upstream python - <<'PY'
