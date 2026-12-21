@@ -11,9 +11,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/d1ys3nk0/stp/internal/config"
+	"github.com/d1ys3nk0/stp/internal/provider"
 	"github.com/d1ys3nk0/stp/internal/proxy"
 	"github.com/d1ys3nk0/stp/internal/router"
 	"github.com/d1ys3nk0/stp/internal/subscription"
@@ -40,22 +42,100 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() && key == "" {
 		fmt.Fprintln(diagnostics, "WARNING: anyone who can reach this listener can use your subscriptions. Enable server authentication to restrict access.")
 	}
-	server := &http.Server{Handler: proxy.NewRouter(router.New(cfg, reg).Resolve, key), BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	routes := router.New(cfg, reg)
+	reporter := newCredentialReporter(diagnostics, routes.Revoke)
+	gate := &requestGate{handler: proxy.NewRouter(routes.Resolve, key)}
+	server := &http.Server{Handler: gate, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/v1\n", listener.Addr())
+	reg.StartMaintenance(runCtx, reporter.report)
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
+	var serveErr error
 	select {
-	case err := <-stopped:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
+	case serveErr = <-stopped:
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			return server.Close()
+	}
+	// Stop credential work as soon as serving ends, in parallel with HTTP shutdown.
+	stop()
+	reg.StopMaintenance()
+	shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := server.Shutdown(shutdown); err != nil {
+		_ = server.Close()
+		if serveErr == nil {
+			serveErr = err
 		}
+	}
+	gate.drain()
+	if errors.Is(serveErr, http.ErrServerClosed) {
 		return nil
+	}
+	return serveErr
+}
+
+// requestGate keeps the registry locked until even hijacked handlers have returned.
+type requestGate struct {
+	handler http.Handler
+	mu      sync.Mutex
+	closed  bool
+	active  sync.WaitGroup
+}
+
+func (g *requestGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	g.active.Add(1)
+	g.mu.Unlock()
+	defer g.active.Done()
+	g.handler.ServeHTTP(w, r)
+}
+func (g *requestGate) drain() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.active.Wait()
+}
+
+type credentialReporter struct {
+	mu        sync.Mutex
+	out       io.Writer
+	revoke    func(string)
+	lastRetry map[string]time.Time
+}
+
+func newCredentialReporter(out io.Writer, revoke func(string)) *credentialReporter {
+	return &credentialReporter{out: out, revoke: revoke, lastRetry: make(map[string]time.Time)}
+}
+func (r *credentialReporter) report(name string, event provider.CredentialEvent) {
+	switch event.Kind {
+	case provider.CredentialScheduled, provider.CredentialRefreshed, provider.CredentialRetry, provider.CredentialRecovered, provider.CredentialRevoked:
+	default:
+		return
+	}
+	if event.Kind == provider.CredentialRevoked {
+		r.revoke(name)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if event.Kind == provider.CredentialRetry {
+		now := time.Now()
+		if now.Sub(r.lastRetry[name]) < time.Minute {
+			return
+		}
+		r.lastRetry[name] = now
+	}
+	if event.Kind == provider.CredentialRecovered {
+		delete(r.lastRetry, name)
+	}
+	if event.Delay > 0 {
+		fmt.Fprintf(r.out, "subscription %s: credentials %s in %s\n", name, event.Kind, event.Delay)
+	} else {
+		fmt.Fprintf(r.out, "subscription %s: credentials %s\n", name, event.Kind)
 	}
 }

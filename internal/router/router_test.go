@@ -415,3 +415,19 @@ func TestLegacyUntypedBindingFailsClosed(t *testing.T) {
 		t.Fatalf("legacy identity: %d", code)
 	}
 }
+
+func TestMaintenanceRevocationImmediatelyExcludesSubscription(t *testing.T) {
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	r := router.New(cfg, reg)
+	r.Revoke("a")
+	route, _ := r.Resolve("GET", "/v1/models")
+	s, code := route.Select(context.Background(), nil)
+	if code != 0 {
+		t.Fatal(code)
+	}
+	h, _, err := s.Authorization(context.Background())
+	if err != nil || h.Get("Chatgpt-Account-Id") != "b" {
+		t.Fatalf("selected %v, %v", h, err)
+	}
+}

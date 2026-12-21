@@ -29,6 +29,13 @@ type Router struct {
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
 	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}}
 }
+
+// Revoke permanently excludes a subscription until the server restarts.
+func (r *Router) Revoke(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.markFailure(name, provider.ErrReauthenticate)
+}
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	group := "default"
 	normalized := path

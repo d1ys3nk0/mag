@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"github.com/d1ys3nk0/stp/internal/config"
+	"github.com/d1ys3nk0/stp/internal/provider"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,4 +76,41 @@ func TestCredentialCompatibilityAndBusyRead(t *testing.T) {
 	if err = m.Delete("main"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type maintainer struct {
+	started chan struct{}
+	stopped chan struct{}
+	release chan struct{}
+}
+
+func (*maintainer) Login(context.Context, string, string) error     { return nil }
+func (*maintainer) Status(context.Context) (provider.Status, error) { return provider.Status{}, nil }
+func (*maintainer) ReadStatus(context.Context) (provider.Status, error) {
+	return provider.Status{}, nil
+}
+func (*maintainer) Target(string, string) (*url.URL, int)                      { return nil, 0 }
+func (*maintainer) Authorization(context.Context) (http.Header, uint64, error) { return nil, 0, nil }
+func (*maintainer) Invalidate(uint64)                                          {}
+func (m *maintainer) MaintainCredentials(ctx context.Context, report func(provider.CredentialEvent)) {
+	close(m.started)
+	<-ctx.Done()
+	close(m.stopped)
+	<-m.release
+}
+func TestRegistryStopsAndJoinsMaintenanceBeforeClose(t *testing.T) {
+	m := &maintainer{started: make(chan struct{}), stopped: make(chan struct{}), release: make(chan struct{})}
+	reg := &subscription.Registry{Subscriptions: map[string]*subscription.Subscription{"one": {Client: m}}}
+	reg.StartMaintenance(context.Background(), func(string, provider.CredentialEvent) {})
+	<-m.started
+	done := make(chan struct{})
+	go func() { _ = reg.Close(); close(done) }()
+	<-m.stopped
+	select {
+	case <-done:
+		t.Fatal("Close returned before maintenance exited")
+	default:
+	}
+	close(m.release)
+	<-done
 }

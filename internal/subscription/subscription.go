@@ -89,9 +89,34 @@ func (m *Manager) Acquire(name, kind string) (*Subscription, error) {
 type Registry struct {
 	Subscriptions map[string]*Subscription
 	Root          string
+	cancel        context.CancelFunc
+	maintenance   sync.WaitGroup
+}
+
+// StartMaintenance starts one worker for each named subscription that supports it.
+func (r *Registry) StartMaintenance(ctx context.Context, report func(string, provider.CredentialEvent)) {
+	ctx, r.cancel = context.WithCancel(ctx)
+	for name, s := range r.Subscriptions {
+		if m, ok := s.Client.(provider.CredentialMaintainer); ok {
+			r.maintenance.Add(1)
+			go func() {
+				defer r.maintenance.Done()
+				m.MaintainCredentials(ctx, func(event provider.CredentialEvent) { report(name, event) })
+			}()
+		}
+	}
+}
+
+// StopMaintenance requests cancellation without waiting for active workers.
+func (r *Registry) StopMaintenance() {
+	if r.cancel != nil {
+		r.cancel()
+	}
 }
 
 func (r *Registry) Close() error {
+	r.StopMaintenance()
+	r.maintenance.Wait()
 	var result error
 	for _, s := range r.Subscriptions {
 		result = errors.Join(result, s.Close())

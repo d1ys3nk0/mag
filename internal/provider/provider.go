@@ -40,3 +40,22 @@ type Window struct {
 	UsedPercent float64   `json:"used_percent"`
 	ResetsAt    time.Time `json:"resets_at"`
 }
+
+// CredentialMaintainer keeps a locked subscription's credentials current until cancellation.
+type CredentialMaintainer interface {
+	MaintainCredentials(context.Context, func(CredentialEvent))
+}
+
+const (
+	CredentialScheduled = "scheduled"
+	CredentialRefreshed = "refreshed"
+	CredentialRetry     = "retry"
+	CredentialRecovered = "recovered"
+	CredentialRevoked   = "revoked"
+)
+
+// CredentialEvent carries only the event kind and a scheduling delay.
+type CredentialEvent struct {
+	Kind  string
+	Delay time.Duration
+}
