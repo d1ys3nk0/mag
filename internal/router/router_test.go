@@ -2,9 +2,13 @@ package router_test
 
 import (
 	"context"
+	"errors"
+	"github.com/d1ys3nk0/stp/internal/proxy"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/stp/internal/config"
 	"github.com/d1ys3nk0/stp/internal/provider"
@@ -124,5 +128,125 @@ func TestChangedAccountConflictsAndConcurrentRequestsStayPinned(t *testing.T) {
 	route, _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"same"}}); code != http.StatusConflict {
 		t.Fatal(code)
+	}
+}
+
+type cancellationClient struct {
+	fake
+	entered chan struct{}
+}
+
+func (f *cancellationClient) Authorization(ctx context.Context) (http.Header, uint64, error) {
+	if ctx.Done() != nil {
+		select {
+		case f.entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, 0, ctx.Err()
+	}
+	return f.fake.Authorization(ctx)
+}
+func TestCanceledSelectionDoesNotDisableSubscription(t *testing.T) {
+	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { _, code := route.Select(ctx, http.Header{"Thread-Id": []string{"canceled"}}); done <- code }()
+	<-c.entered
+	cancel()
+	if code := <-done; code != http.StatusServiceUnavailable {
+		t.Fatal(code)
+	}
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"next"}}); code != 0 {
+		t.Fatalf("healthy subscription disabled: %d", code)
+	}
+}
+
+type checkedClient struct {
+	fake
+	checks atomic.Int32
+}
+
+func (f *checkedClient) Status(context.Context) (provider.Status, error) {
+	f.checks.Add(1)
+	return provider.Status{}, nil
+}
+func TestUnavailableMemberRecoversWithoutSwitchingPinnedConversation(t *testing.T) {
+	a := &checkedClient{fake: fake{"a"}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: a}, "b": {Client: &fake{"b"}}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	selectID := func(id string) (proxy.Source, int) {
+		return route.Select(context.Background(), http.Header{"Thread-Id": []string{id}})
+	}
+	pinned, code := selectID("pinned")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	notifier, ok := pinned.(interface{ Unavailable() })
+	if !ok {
+		t.Fatal("source cannot report an outage")
+	}
+	notifier.Unavailable()
+	if _, code := selectID("pinned"); code != http.StatusServiceUnavailable {
+		t.Fatalf("pinned unavailable: %d", code)
+	}
+	other, code := selectID("new")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	h, _, _ := other.Authorization(context.Background())
+	if h.Get("Chatgpt-Account-Id") != "b" {
+		t.Fatal("new dialog did not skip unavailable subscription")
+	}
+	if a.checks.Load() != 0 {
+		t.Fatal("revalidated before cooldown")
+	}
+	time.Sleep(5200 * time.Millisecond)
+	codes := make(chan int, 12)
+	for i := 0; i < 12; i++ {
+		go func() { _, code := selectID("pinned"); codes <- code }()
+	}
+	for i := 0; i < 12; i++ {
+		if code := <-codes; code != 0 {
+			t.Fatalf("recovery: %d", code)
+		}
+	}
+	if got := a.checks.Load(); got != 1 {
+		t.Fatalf("revalidations: %d", got)
+	}
+}
+
+func TestCanceledSourceAuthorizationDoesNotAffectConcurrentRequests(t *testing.T) {
+	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	s, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"first"}})
+	if code != 0 {
+		t.Fatal(code)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, _, err := s.Authorization(ctx); done <- err }()
+	<-c.entered
+	results := make(chan int, 10)
+	for i := 0; i < 10; i++ {
+		go func() {
+			_, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"next"}})
+			results <- code
+		}()
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("authorization: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if code := <-results; code != 0 {
+			t.Fatalf("concurrent request: %d", code)
+		}
 	}
 }

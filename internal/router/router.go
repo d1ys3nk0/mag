@@ -94,6 +94,9 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 		start = r.next.Start(group, len(g.Subscriptions))
 	}
 	for n := 0; n < len(g.Subscriptions); n++ {
+		if ctx.Err() != nil {
+			return nil, http.StatusServiceUnavailable
+		}
 		index := (start + n) % len(g.Subscriptions)
 		name := g.Subscriptions[index]
 		s := r.reg.Subscriptions[name]
@@ -102,6 +105,9 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 		}
 		headers, _, err := s.Client.Authorization(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, http.StatusServiceUnavailable
+			}
 			r.markFailure(name, err)
 			continue
 		}
@@ -151,7 +157,9 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	}
 	h, _, err := s.Client.Authorization(ctx)
 	if err != nil {
-		r.markFailure(b.Subscription, err)
+		if ctx.Err() == nil {
+			r.markFailure(b.Subscription, err)
+		}
 		return nil, http.StatusServiceUnavailable
 	}
 	if h.Get("Chatgpt-Account-Id") != b.Account {
@@ -168,16 +176,23 @@ func (r *Router) available(ctx context.Context, name string, c provider.Client) 
 		return false
 	}
 	if _, err := c.Status(ctx); err != nil {
-		r.markFailure(name, err)
+		if ctx.Err() == nil {
+			r.markFailure(name, err)
+		}
 		return false
 	}
 	delete(r.health, name)
 	return true
 }
 
+var permanentlyUnavailable = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func (r *Router) markFailure(name string, err error) {
 	if errors.Is(err, provider.ErrReauthenticate) {
-		r.health[name] = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+		r.health[name] = permanentlyUnavailable
+		return
+	}
+	if r.health[name].Equal(permanentlyUnavailable) {
 		return
 	}
 	r.health[name] = time.Now().Add(5 * time.Second)
@@ -191,9 +206,11 @@ type source struct {
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
 	h, g, err := s.Client.Authorization(ctx)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		s.router.mu.Lock()
-		s.router.markFailure(s.name, err)
+		if ctx.Err() == nil {
+			s.router.markFailure(s.name, err)
+		}
 		s.router.mu.Unlock()
 	}
 	return h, g, err
@@ -201,6 +218,13 @@ func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error)
 func (s *source) Invalidate(g uint64) {
 	s.Client.Invalidate(g)
 	s.router.mu.Lock()
-	s.router.health[s.name] = time.Now().Add(5 * time.Second)
+	s.router.markFailure(s.name, nil)
+	s.router.mu.Unlock()
+}
+
+// Unavailable records a transient upstream failure without retrying the request.
+func (s *source) Unavailable() {
+	s.router.mu.Lock()
+	s.router.markFailure(s.name, nil)
 	s.router.mu.Unlock()
 }
