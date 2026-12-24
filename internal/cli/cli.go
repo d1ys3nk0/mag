@@ -1,4 +1,4 @@
-// Package cli implements the stp command line.
+// Package cli implements the mag command line.
 package cli
 
 import (
@@ -12,26 +12,26 @@ import (
 	"sort"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/buildinfo"
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/buildinfo"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 const usage = `Usage:
-  stp [--config PATH] run
-  stp [--config PATH] validate
-  stp [--config PATH] auth NAME (--web | --device | --file PATH)
-  stp [--config PATH] logout NAME
-  stp [--config PATH] status [NAME] [--json]
-  stp version`
+  mag [--config PATH] run
+  mag [--config PATH] validate
+  mag [--config PATH] auth NAME (--web | --device | --file PATH)
+  mag [--config PATH] logout NAME
+  mag [--config PATH] status [NAME] [--json]
+  mag version`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	configPath := os.Getenv("STP_CONFIG")
+	configPath := os.Getenv("MAG_CONFIG")
 	if configPath == "" {
 		configPath = "./config.yaml"
 	}
@@ -46,7 +46,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		args = args[1:]
 	}
 	if len(args) == 0 {
-		return errors.New("missing command, see stp --help")
+		return errors.New("missing command, see mag --help")
 	}
 	cmd, args := args[0], args[1:]
 	if cmd == "version" || cmd == "--version" {
@@ -60,7 +60,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
 	}
 	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" {
-		return errors.New("unknown command, see stp --help")
+		return errors.New("unknown command, see mag --help")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprintln(out, usage)
@@ -89,7 +89,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		if cmd == "run" {
 			return errors.New("run no longer accepts a name or listener flags; configure groups and server in the config file")
 		}
-		return fmt.Errorf("invalid arguments for %s, see stp --help", cmd)
+		return fmt.Errorf("invalid arguments for %s, see mag --help", cmd)
 	}
 	if cmd == "logout" {
 		m, err := subscription.Open()

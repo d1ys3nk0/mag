@@ -22,7 +22,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	headers := r.Header.Clone()
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-stp-") || lower == "chatgpt-account-id" || lower == "connection" || lower == "upgrade" || strings.HasPrefix(lower, "sec-websocket-") {
+		if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-mag-") || lower == "chatgpt-account-id" || lower == "connection" || lower == "upgrade" || strings.HasPrefix(lower, "sec-websocket-") {
 			headers.Del(name)
 		}
 	}
@@ -55,7 +55,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 		notifyUnavailable(source)
-		http.Error(w, "stp: upstream unavailable", http.StatusBadGateway)
+		http.Error(w, "mag: upstream unavailable", http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()

@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/proxy"
-	"github.com/d1ys3nk0/stp/internal/router"
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config, diagnostics io.Writer) error {

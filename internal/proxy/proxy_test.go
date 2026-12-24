@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 )
 
 type source struct{ endpoint *url.URL }

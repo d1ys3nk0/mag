@@ -15,7 +15,7 @@ func (c *Client) Login(ctx context.Context, method, file string) error {
 	switch method {
 	case "file":
 	case "web", "device":
-		home, err := os.MkdirTemp("", "stp-codex-")
+		home, err := os.MkdirTemp("", "mag-codex-")
 		if err != nil {
 			return errors.New("create isolated Codex home")
 		}
@@ -67,7 +67,7 @@ func loginEnvironment(env []string) []string {
 		switch {
 		case strings.HasPrefix(key, "CODEX_"):
 		case strings.HasPrefix(key, "OPENAI_"):
-		case key == "STP_API_KEY":
+		case key == "MAG_API_KEY":
 		case key == "RUST_LOG":
 		default:
 			filtered = append(filtered, entry)

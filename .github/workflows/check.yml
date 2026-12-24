@@ -42,8 +42,8 @@ jobs:
       - name: Check release contents
         run: |
           for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
-            archive=(dist/stp_*_"$target".tar.gz)
-            for file in stp LICENSE README.md; do
+            archive=(dist/mag_*_"$target".tar.gz)
+            for file in mag LICENSE README.md; do
               tar tzf "${archive[0]}" | grep -Fx "$file"
             done
           done
@@ -59,8 +59,8 @@ jobs:
           docker compose -f compose.yml config -q
           go_version=$(awk '$1 == "go" {print $2}' go.mod)
           for arch in amd64 arm64; do
-            docker buildx build --platform "linux/$arch" --load -t "stp:$arch" \
+            docker buildx build --platform "linux/$arch" --load -t "mag:$arch" \
               --build-arg "GO_VERSION=$go_version" --build-arg "COMMIT=$GITHUB_SHA" .
-            test "$(docker image inspect -f '{{.Architecture}}' "stp:$arch")" = "$arch"
+            test "$(docker image inspect -f '{{.Architecture}}' "mag:$arch")" = "$arch"
           done
-          sh scripts/smoke-image.sh stp:amd64 dev "$GITHUB_SHA"
+          sh scripts/smoke-image.sh mag:amd64 dev "$GITHUB_SHA"

@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/policy"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/proxy"
-	"github.com/d1ys3nk0/stp/internal/router"
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/policy"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -51,8 +51,8 @@ func (*syntheticClient) Invalidate(uint64) {}
 type groupedObservation struct{ path, thread, session string }
 
 func TestCodexGroupedRouterResume(t *testing.T) {
-	if os.Getenv("STP_TEST_CODEX") != "1" {
-		t.Skip("set STP_TEST_CODEX=1 to run isolated Codex")
+	if os.Getenv("MAG_TEST_CODEX") != "1" {
+		t.Skip("set MAG_TEST_CODEX=1 to run isolated Codex")
 	}
 	codex, err := exec.LookPath("codex")
 	if err != nil {
@@ -93,7 +93,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 					reader = z
 				}
 				body, _ := io.ReadAll(reader)
-				if strings.Contains(string(body), "STP_CANCEL_REQUEST") {
+				if strings.Contains(string(body), "MAG_CANCEL_REQUEST") {
 					cancelStarted <- struct{}{}
 					<-r.Context().Done()
 					cancelEnded <- struct{}{}
@@ -104,7 +104,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 					sawCompaction = true
 					mu.Unlock()
 				}
-				if strings.Contains(string(body), "STP_COMPACT_SUMMARY") {
+				if strings.Contains(string(body), "MAG_COMPACT_SUMMARY") {
 					mu.Lock()
 					sawSummary = true
 					mu.Unlock()
@@ -114,7 +114,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 					sawReasoning = true
 					mu.Unlock()
 				}
-				if strings.Contains(string(body), "STP_TOOL_OK") && strings.Contains(string(body), "function_call_output") {
+				if strings.Contains(string(body), "MAG_TOOL_OK") && strings.Contains(string(body), "function_call_output") {
 					mu.Lock()
 					sawToolOutput = true
 					mu.Unlock()
@@ -123,16 +123,16 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 				fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\",\"status\":\"in_progress\",\"output\":[]}}\n\n")
 				if index == 1 {
 					fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_test\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Synthetic reasoning\"}]}}\n\n")
-					fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_test\",\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call_test\",\"arguments\":\"{\\\"cmd\\\":\\\"printf STP_TOOL_OK\\\"}\",\"status\":\"completed\"}}\n\n")
+					fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_test\",\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call_test\",\"arguments\":\"{\\\"cmd\\\":\\\"printf MAG_TOOL_OK\\\"}\",\"status\":\"completed\"}}\n\n")
 					fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
 					return
 				}
 				if index == 3 {
-					fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_summary\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"STP_COMPACT_SUMMARY\",\"annotations\":[]}]}}\n\n")
+					fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_summary\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"MAG_COMPACT_SUMMARY\",\"annotations\":[]}]}}\n\n")
 					fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_summary\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
 					return
 				}
-				fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"STP_GROUP_OK\",\"annotations\":[]}]}}\n\n")
+				fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"MAG_GROUP_OK\",\"annotations\":[]}]}}\n\n")
 				fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1000,\"output_tokens\":1,\"total_tokens\":1001}}}\n\n")
 			}))
 			defer upstream.Close()
@@ -146,7 +146,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 			server := httptest.NewServer(proxy.NewRouter(router.New(cfg, reg).Resolve, ""))
 			defer server.Close()
 			home := t.TempDir()
-			conf := fmt.Sprintf("model_auto_compact_token_limit = 100\nmodel_context_window = 10000\nmodel_provider = \"stp\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.stp]\nname = \"STP\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n", server.URL+"/team/v1")
+			conf := fmt.Sprintf("model_auto_compact_token_limit = 100\nmodel_context_window = 10000\nmodel_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n", server.URL+"/team/v1")
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(conf), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -159,7 +159,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 				cmd.Dir = home
 				cmd.Env = env
 				out, err := cmd.CombinedOutput()
-				if err != nil || !strings.Contains(string(out), "STP_GROUP_OK") {
+				if err != nil || !strings.Contains(string(out), "MAG_GROUP_OK") {
 					t.Fatalf("codex: %v\n%s", err, out)
 				}
 			}
@@ -203,7 +203,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 			mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, codex, "exec", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "STP_CANCEL_REQUEST")
+			cmd := exec.CommandContext(ctx, codex, "exec", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "MAG_CANCEL_REQUEST")
 			cmd.Dir = home
 			cmd.Env = env
 			if err := cmd.Start(); err != nil {
@@ -232,8 +232,8 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 }
 
 func TestCodexGroupedWebSocket(t *testing.T) {
-	if os.Getenv("STP_TEST_CODEX") != "1" || os.Getenv("STP_TEST_CODEX_WEBSOCKET") != "1" {
-		t.Skip("set both STP_TEST_CODEX and STP_TEST_CODEX_WEBSOCKET")
+	if os.Getenv("MAG_TEST_CODEX") != "1" || os.Getenv("MAG_TEST_CODEX_WEBSOCKET") != "1" {
+		t.Skip("set both MAG_TEST_CODEX and MAG_TEST_CODEX_WEBSOCKET")
 	}
 	codex, err := exec.LookPath("codex")
 	if err != nil {
@@ -255,7 +255,7 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	server := httptest.NewServer(proxy.NewRouter(router.New(cfg, reg).Resolve, ""))
 	defer server.Close()
 	home := t.TempDir()
-	conf := fmt.Sprintf("model_provider = \"stp\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.stp]\nname = \"STP\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/team/v1")
+	conf := fmt.Sprintf("model_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/team/v1")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(conf), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "STP_SMOKE_OK") {
+	if err != nil || !strings.Contains(string(out), "MAG_SMOKE_OK") {
 		t.Fatalf("codex: %v\n%s", err, out)
 	}
 	select {

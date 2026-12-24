@@ -3,18 +3,18 @@ package router_test
 import (
 	"context"
 	"errors"
-	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 	"net/http"
 	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/affinity"
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/router"
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/affinity"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 type fake struct{ account string }

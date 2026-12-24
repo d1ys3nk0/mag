@@ -54,7 +54,7 @@ func (s *Store) Exists() (bool, error) {
 // atomically replaced on disk so large Codex tokens fit macOS Keychain limits.
 
 func (s *Store) loadKey() ([]byte, error) {
-	value, err := keyring.Get("stp", s.key)
+	value, err := keyring.Get("mag", s.key)
 	if errors.Is(err, keyring.ErrNotFound) {
 		return nil, os.ErrNotExist
 	}
@@ -120,13 +120,13 @@ func (s *Store) Save(data []byte) error {
 		return err
 	}
 	if fresh {
-		switch os.Getenv("STP_CREDENTIAL_STORE") {
+		switch os.Getenv("MAG_CREDENTIAL_STORE") {
 		case "file":
 			backend = "file"
 		case "", "keyring":
 			backend = "keyring"
 		default:
-			return errors.New("STP_CREDENTIAL_STORE must be file or keyring")
+			return errors.New("MAG_CREDENTIAL_STORE must be file or keyring")
 		}
 	}
 	if backend == "keyring" {
@@ -136,8 +136,8 @@ func (s *Store) Save(data []byte) error {
 			if _, err := io.ReadFull(rand.Reader, key); err != nil {
 				return err
 			}
-			err = keyring.Set("stp", s.key, base64.StdEncoding.EncodeToString(key))
-			if err != nil && headlessLinux() && os.Getenv("STP_CREDENTIAL_STORE") == "" {
+			err = keyring.Set("mag", s.key, base64.StdEncoding.EncodeToString(key))
+			if err != nil && headlessLinux() && os.Getenv("MAG_CREDENTIAL_STORE") == "" {
 				backend = "file"
 			} else if err != nil {
 				return fmt.Errorf("save credentials key to system keyring: %w", err)
@@ -152,14 +152,14 @@ func (s *Store) Save(data []byte) error {
 			aead, err := makeAEAD(key)
 			if err != nil {
 				if fresh {
-					_ = keyring.Delete("stp", s.key)
+					_ = keyring.Delete("mag", s.key)
 				}
 				return err
 			}
 			nonce := make([]byte, aead.NonceSize())
 			if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
 				if fresh {
-					_ = keyring.Delete("stp", s.key)
+					_ = keyring.Delete("mag", s.key)
 				}
 				return err
 			}
@@ -170,7 +170,7 @@ func (s *Store) Save(data []byte) error {
 		if fresh {
 			cleanupErr := removeRegular(s.secret())
 			if backend == "keyring" {
-				cleanupErr = errors.Join(cleanupErr, keyring.Delete("stp", s.key))
+				cleanupErr = errors.Join(cleanupErr, keyring.Delete("mag", s.key))
 			}
 			return errors.Join(err, cleanupErr)
 		}
@@ -180,7 +180,7 @@ func (s *Store) Save(data []byte) error {
 		if err := writeAtomic(s.marker(), []byte(backend)); err != nil {
 			cleanupErr := errors.Join(removeRegular(s.secret()), removeRegular(s.marker()))
 			if backend == "keyring" {
-				cleanupErr = errors.Join(cleanupErr, keyring.Delete("stp", s.key))
+				cleanupErr = errors.Join(cleanupErr, keyring.Delete("mag", s.key))
 			}
 			return errors.Join(err, cleanupErr)
 		}
@@ -197,7 +197,7 @@ func (s *Store) Delete() error {
 		return err
 	}
 	if backend == "keyring" {
-		err = keyring.Delete("stp", s.key)
+		err = keyring.Delete("mag", s.key)
 		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 			return fmt.Errorf("delete credentials key from system keyring: %w", err)
 		}
@@ -212,7 +212,7 @@ func (s *Store) Delete() error {
 }
 
 func writeAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".stp-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".mag-*")
 	if err != nil {
 		return err
 	}

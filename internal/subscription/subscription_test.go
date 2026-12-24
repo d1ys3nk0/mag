@@ -3,19 +3,19 @@ package subscription_test
 import (
 	"context"
 	"errors"
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 func TestAcquireAllRollsBackOnBusy(t *testing.T) {
-	t.Setenv("STP_HOME", t.TempDir())
+	t.Setenv("MAG_HOME", t.TempDir())
 	m, err := subscription.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -37,8 +37,8 @@ func TestAcquireAllRollsBackOnBusy(t *testing.T) {
 
 func TestCredentialCompatibilityAndBusyRead(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("STP_HOME", root)
-	t.Setenv("STP_CREDENTIAL_STORE", "file")
+	t.Setenv("MAG_HOME", root)
+	t.Setenv("MAG_CREDENTIAL_STORE", "file")
 	if err := os.MkdirAll(filepath.Join(root, "profiles"), 0700); err != nil {
 		t.Fatal(err)
 	}

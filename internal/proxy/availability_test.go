@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/gorilla/websocket"
 )
 

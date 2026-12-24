@@ -9,14 +9,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/d1ys3nk0/stp/internal/credential"
+	"github.com/d1ys3nk0/mag/internal/credential"
 	"github.com/zalando/go-keyring"
 )
 
 func TestKeyringProtectsLargeCredentials(t *testing.T) {
 	keyring.MockInit()
 	defer keyring.MockRestore()
-	t.Setenv("STP_CREDENTIAL_STORE", "keyring")
+	t.Setenv("MAG_CREDENTIAL_STORE", "keyring")
 	root := t.TempDir()
 	s := credential.New(root, "main")
 	data := bytes.Repeat([]byte("synthetic-codex-token-"), 600)
@@ -24,7 +24,7 @@ func TestKeyringProtectsLargeCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(root))
-	storedKey, err := keyring.Get("stp", hex.EncodeToString(sum[:])+":main")
+	storedKey, err := keyring.Get("mag", hex.EncodeToString(sum[:])+":main")
 	if err != nil || len(storedKey) != 44 {
 		t.Fatalf("unexpected keyring entry length %d: %v", len(storedKey), err)
 	}
@@ -53,7 +53,7 @@ func TestKeyringProtectsLargeCredentials(t *testing.T) {
 func TestDeniedDesktopKeyringDoesNotFallBack(t *testing.T) {
 	keyring.MockInitWithError(errors.New("locked"))
 	defer keyring.MockRestore()
-	t.Setenv("STP_CREDENTIAL_STORE", "")
+	t.Setenv("MAG_CREDENTIAL_STORE", "")
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/desktop")
 	t.Setenv("DISPLAY", ":0")
 	root := t.TempDir()
@@ -69,7 +69,7 @@ func TestDeniedDesktopKeyringDoesNotFallBack(t *testing.T) {
 func TestFailureToWriteSecretRemovesNewKeyringEntry(t *testing.T) {
 	keyring.MockInit()
 	defer keyring.MockRestore()
-	t.Setenv("STP_CREDENTIAL_STORE", "keyring")
+	t.Setenv("MAG_CREDENTIAL_STORE", "keyring")
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "credentials", "main.json"), 0700); err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestFailureToWriteSecretRemovesNewKeyringEntry(t *testing.T) {
 		t.Fatal("save unexpectedly succeeded")
 	}
 	sum := sha256.Sum256([]byte(root))
-	if _, err := keyring.Get("stp", hex.EncodeToString(sum[:])+":main"); !errors.Is(err, keyring.ErrNotFound) {
+	if _, err := keyring.Get("mag", hex.EncodeToString(sum[:])+":main"); !errors.Is(err, keyring.ErrNotFound) {
 		t.Fatalf("key remains: %v", err)
 	}
 }

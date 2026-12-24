@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider"
 )
 
 const (
@@ -149,7 +149,7 @@ func (c *Client) ensureCurrent(ctx context.Context, proactive bool) error {
 	if c.current == nil {
 		raw, err := c.store.Load()
 		if errors.Is(err, os.ErrNotExist) {
-			return errors.New("profile has no ChatGPT credentials; use stp auth")
+			return errors.New("profile has no ChatGPT credentials; use mag auth")
 		}
 		if err != nil {
 			return fmt.Errorf("load ChatGPT credentials: %w", err)

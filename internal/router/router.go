@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/affinity"
-	"github.com/d1ys3nk0/stp/internal/balancer"
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/proxy"
-	"github.com/d1ys3nk0/stp/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/affinity"
+	"github.com/d1ys3nk0/mag/internal/balancer"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 type Router struct {

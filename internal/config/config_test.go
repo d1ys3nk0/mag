@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/d1ys3nk0/stp/internal/config"
+	"github.com/d1ys3nk0/mag/internal/config"
 )
 
 func TestLoadDefaultsAndModelPolicy(t *testing.T) {
@@ -20,7 +20,7 @@ func TestLoadDefaultsAndModelPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 || c.Server.Auth.APIKeyEnv != "STP_API_KEY" {
+	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 || c.Server.Auth.APIKeyEnv != "MAG_API_KEY" {
 		t.Fatalf("unexpected defaults: %+v", c.Server)
 	}
 	p := c.Groups["default"].Models

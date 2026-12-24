@@ -8,7 +8,7 @@ import (
 	"os"
 	"regexp"
 
-	"github.com/d1ys3nk0/stp/internal/policy"
+	"github.com/d1ys3nk0/mag/internal/policy"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -44,7 +44,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, Auth: Auth{APIKeyEnv: "STP_API_KEY"}}}
+	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, Auth: Auth{APIKeyEnv: "MAG_API_KEY"}}}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("config: %w", err)

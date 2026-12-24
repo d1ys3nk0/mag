@@ -29,7 +29,7 @@ set -eu
 [ . -ef "$CODEX_HOME" ]
 [ -z "${CODEX_REFRESH_TOKEN_URL_OVERRIDE-}" ]
 [ -z "${OPENAI_API_KEY-}" ]
-[ -z "${STP_API_KEY-}" ]
+[ -z "${MAG_API_KEY-}" ]
 printf '%%s' "$CODEX_HOME" > "$TEST_MARKER"
 umask 077
 cat > auth.json <<'AUTH'
@@ -45,7 +45,7 @@ AUTH
 			t.Setenv("TEST_MARKER", marker)
 			t.Setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://example.test")
 			t.Setenv("OPENAI_API_KEY", "synthetic-api-key")
-			t.Setenv("STP_API_KEY", "synthetic-local-key")
+			t.Setenv("MAG_API_KEY", "synthetic-local-key")
 			store := new(memoryStore)
 			client := New(store)
 			if err := client.Login(t.Context(), method, ""); err != nil {

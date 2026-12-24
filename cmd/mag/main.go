@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/d1ys3nk0/stp/internal/cli"
+	"github.com/d1ys3nk0/mag/internal/cli"
 )
 
 func main() {
@@ -15,7 +15,7 @@ func main() {
 	err := cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "stp:", err)
+		fmt.Fprintln(os.Stderr, "mag:", err)
 		os.Exit(1)
 	}
 }

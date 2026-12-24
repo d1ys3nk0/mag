@@ -18,5 +18,5 @@ func String() string {
 			}
 		}
 	}
-	return "stp " + version + " (" + revision + ")"
+	return "mag " + version + " (" + revision + ")"
 }

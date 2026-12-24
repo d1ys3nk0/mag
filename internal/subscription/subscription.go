@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/d1ys3nk0/stp/internal/config"
-	"github.com/d1ys3nk0/stp/internal/provider"
-	"github.com/d1ys3nk0/stp/internal/provider/chatgpt"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider/chatgpt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,7 +15,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/d1ys3nk0/stp/internal/credential"
+	"github.com/d1ys3nk0/mag/internal/credential"
 )
 
 var ErrBusy = errors.New("subscription is in use")
@@ -33,13 +33,13 @@ type Subscription struct {
 
 // Open uses only the supplied configuration. Legacy profile metadata is ignored.
 func Open() (*Manager, error) {
-	root := os.Getenv("STP_HOME")
+	root := os.Getenv("MAG_HOME")
 	if root == "" {
 		dir, err := os.UserConfigDir()
 		if err != nil {
 			return nil, err
 		}
-		root = filepath.Join(dir, "stp")
+		root = filepath.Join(dir, "mag")
 	}
 	root, err := filepath.Abs(root)
 	if err != nil {

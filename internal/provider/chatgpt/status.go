@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider"
 )
 
 func (c *Client) Status(ctx context.Context) (provider.Status, error) {
@@ -43,7 +43,7 @@ func (c *Client) Status(ctx context.Context) (provider.Status, error) {
 func (c *Client) ReadStatus(ctx context.Context) (provider.Status, error) {
 	raw, err := c.store.Load()
 	if errors.Is(err, os.ErrNotExist) {
-		return provider.Status{}, errors.New("profile has no ChatGPT credentials; use stp auth")
+		return provider.Status{}, errors.New("profile has no ChatGPT credentials; use mag auth")
 	}
 	if err != nil {
 		return provider.Status{}, fmt.Errorf("load ChatGPT credentials: %w", err)

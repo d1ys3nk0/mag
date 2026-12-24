@@ -62,16 +62,16 @@ func NewRouter(resolve Resolve, key string) http.Handler {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.key != "" && !validKey(r.Header.Values("Authorization"), h.key) {
-		http.Error(w, "stp: unauthorized", http.StatusUnauthorized)
+		http.Error(w, "mag: unauthorized", http.StatusUnauthorized)
 		return
 	}
 	// Absolute-form requests and ambiguous encodings are never interpreted as destinations.
 	if r.URL.IsAbs() || r.URL.Host != "" || r.URL.RawPath != "" || strings.Contains(r.URL.Path, "//") || strings.Contains(r.URL.Path, "\\") {
-		http.Error(w, "stp: invalid request target", http.StatusBadRequest)
+		http.Error(w, "mag: invalid request target", http.StatusBadRequest)
 		return
 	}
 	if _, err := url.QueryUnescape(r.URL.RawQuery); err != nil {
-		http.Error(w, "stp: invalid query", http.StatusBadRequest)
+		http.Error(w, "mag: invalid query", http.StatusBadRequest)
 		return
 	}
 	route, code := h.resolve(r.Method, r.URL.Path)
@@ -80,12 +80,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || route.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
-		http.Error(w, "stp: unsupported upgrade", http.StatusBadRequest)
+		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
 	}
 	target := route.Target
 	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-		http.Error(w, "stp: invalid provider destination", http.StatusBadGateway)
+		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
 		return
 	}
 	if route.Models != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
@@ -95,7 +95,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if route.Select == nil {
-		http.Error(w, "stp: invalid route", http.StatusBadGateway)
+		http.Error(w, "mag: invalid route", http.StatusBadGateway)
 		return
 	}
 	source, status := route.Select(r.Context(), r.Header.Clone())
@@ -104,21 +104,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if source == nil {
-		http.Error(w, "stp: invalid source", http.StatusBadGateway)
+		http.Error(w, "mag: invalid source", http.StatusBadGateway)
 		return
 	}
 	auth, generation, err := source.Authorization(r.Context())
 	if err != nil {
-		http.Error(w, "stp: authorization unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "mag: authorization unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if len(auth.Values("Authorization")) != 1 || auth.Get("Authorization") == "" {
-		http.Error(w, "stp: authorization unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "mag: authorization unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if requested := r.Header.Values("Chatgpt-Account-Id"); len(requested) > 0 {
 		if len(requested) != 1 || requested[0] != auth.Get("Chatgpt-Account-Id") {
-			http.Error(w, "stp: conflicting account", http.StatusBadRequest)
+			http.Error(w, "mag: conflicting account", http.StatusBadRequest)
 			return
 		}
 	}
@@ -139,7 +139,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Host = target.Host
 			for name := range pr.Out.Header {
 				lower := strings.ToLower(name)
-				if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-stp-") || lower == "chatgpt-account-id" {
+				if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-mag-") || lower == "chatgpt-account-id" {
 					pr.Out.Header.Del(name)
 				}
 			}
@@ -171,10 +171,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			notifyUnavailable(source)
 			var timeout net.Error
 			if errors.As(err, &timeout) && timeout.Timeout() {
-				http.Error(w, "stp: upstream timeout", http.StatusGatewayTimeout)
+				http.Error(w, "mag: upstream timeout", http.StatusGatewayTimeout)
 				return
 			}
-			http.Error(w, "stp: upstream unavailable", http.StatusBadGateway)
+			http.Error(w, "mag: upstream unavailable", http.StatusBadGateway)
 		},
 	}
 	p.ServeHTTP(w, r)

@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-var ErrReauthenticate = errors.New("subscription credentials were rejected; reauthenticate with stp auth")
+var ErrReauthenticate = errors.New("subscription credentials were rejected; reauthenticate with mag auth")
 
 // Store holds a single profile's opaque credentials.
 type Store interface {

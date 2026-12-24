@@ -1,7 +1,7 @@
 package affinity_test
 
 import (
-	"github.com/d1ys3nk0/stp/internal/affinity"
+	"github.com/d1ys3nk0/mag/internal/affinity"
 	"testing"
 )
 

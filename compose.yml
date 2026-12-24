@@ -1,8 +1,8 @@
 ---
 
 services:
-  stp:
-    image: ghcr.io/d1ys3nk0/stp:latest
+  mag:
+    image: ghcr.io/d1ys3nk0/mag:latest
     restart: unless-stopped
     stop_grace_period: 70s
     read_only: true

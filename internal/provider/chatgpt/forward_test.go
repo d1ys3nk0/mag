@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 )
 
 // loopbackClient retains the provider's actual routing and identity rules,

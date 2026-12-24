@@ -66,7 +66,7 @@ jobs:
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$REVISION" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --tag "ghcr.io/d1ys3nk0/stp:$version" --tag "ghcr.io/d1ys3nk0/stp:$minor" --tag ghcr.io/d1ys3nk0/stp:latest .
+            --tag "ghcr.io/d1ys3nk0/mag:$version" --tag "ghcr.io/d1ys3nk0/mag:$minor" --tag ghcr.io/d1ys3nk0/mag:latest .
   verify-release:
     needs: publish
     runs-on: ubuntu-latest

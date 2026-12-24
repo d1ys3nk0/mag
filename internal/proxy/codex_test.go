@@ -17,14 +17,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/proxy"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 )
 
 // TestCodexClient is opt-in because it executes a locally installed Codex CLI.
 // The only model endpoint is a synthetic local upstream.
 func TestCodexClient(t *testing.T) {
-	if os.Getenv("STP_TEST_CODEX") != "1" {
-		t.Skip("set STP_TEST_CODEX=1 to run the local Codex smoke test")
+	if os.Getenv("MAG_TEST_CODEX") != "1" {
+		t.Skip("set MAG_TEST_CODEX=1 to run the local Codex smoke test")
 	}
 	codex, err := exec.LookPath("codex")
 	if err != nil {
@@ -42,7 +42,7 @@ func TestCodexClient(t *testing.T) {
 				if r.Header.Get("Authorization") != "Bearer upstream" {
 					t.Error("incorrect upstream auth")
 				}
-				if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && r.Method == "GET" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				if os.Getenv("MAG_TEST_CODEX_WEBSOCKET") == "1" && r.Method == "GET" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 					serveSyntheticWebSocket(t, w, r)
 					return
 				}
@@ -52,7 +52,7 @@ func TestCodexClient(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\",\"status\":\"in_progress\",\"output\":[]}}\n\n")
-				fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"STP_SMOKE_OK\",\"annotations\":[]}]}}\n\n")
+				fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"MAG_SMOKE_OK\",\"annotations\":[]}]}}\n\n")
 				fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
 			}))
 			defer upstream.Close()
@@ -67,9 +67,9 @@ func TestCodexClient(t *testing.T) {
 			}, key))
 			defer server.Close()
 			home := t.TempDir()
-			config := fmt.Sprintf("model_provider = \"stp\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.stp]\nname = \"STP\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/v1")
+			config := fmt.Sprintf("model_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/v1")
 			if withKey {
-				config += "env_key = \"STP_API_KEY\"\n"
+				config += "env_key = \"MAG_API_KEY\"\n"
 			}
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 				t.Fatal(err)
@@ -78,10 +78,10 @@ func TestCodexClient(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, codex, "exec", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "--color", "never", "--output-last-message", filepath.Join(home, "last.txt"), "Return the synthetic result.")
 			cmd.Dir = home
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "STP_API_KEY=" + key, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "MAG_API_KEY=" + key, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
 			out, err := cmd.CombinedOutput()
 			last, readErr := os.ReadFile(filepath.Join(home, "last.txt"))
-			if err != nil || readErr != nil || strings.TrimSpace(string(last)) != "STP_SMOKE_OK" {
+			if err != nil || readErr != nil || strings.TrimSpace(string(last)) != "MAG_SMOKE_OK" {
 				t.Fatalf("codex failed: %v, output file: %v (%q)\n%s", err, readErr, last, out)
 			}
 			if len(received) == 0 {
@@ -93,7 +93,7 @@ func TestCodexClient(t *testing.T) {
 				routes = append(routes, route)
 				t.Log("upstream", route)
 			}
-			if os.Getenv("STP_TEST_CODEX_WEBSOCKET") == "1" && (len(routes) != 1 || !strings.HasPrefix(routes[0], "GET /responses ")) {
+			if os.Getenv("MAG_TEST_CODEX_WEBSOCKET") == "1" && (len(routes) != 1 || !strings.HasPrefix(routes[0], "GET /responses ")) {
 				t.Fatalf("expected one successful WebSocket upgrade and no fallback, got %v", routes)
 			}
 		})
@@ -165,7 +165,7 @@ func serveSyntheticWebSocket(t *testing.T, w http.ResponseWriter, r *http.Reques
 	}
 	events := []string{
 		`{"type":"response.created","response":{"id":"resp_test","status":"in_progress","output":[]}}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"STP_SMOKE_OK","annotations":[]}]}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_test","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"MAG_SMOKE_OK","annotations":[]}]}}`,
 		`{"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`,
 	}
 	for _, event := range events {

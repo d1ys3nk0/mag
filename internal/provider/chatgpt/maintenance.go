@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/d1ys3nk0/stp/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider"
 )
 
 var _ provider.CredentialMaintainer = (*Client)(nil)
