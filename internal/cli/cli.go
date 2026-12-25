@@ -14,6 +14,7 @@ import (
 
 	"github.com/d1ys3nk0/mag/internal/buildinfo"
 	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/credential"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
@@ -24,6 +25,7 @@ const usage = `Usage:
   mag [--config PATH] auth NAME (--web | --device | --file PATH)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
+  mag migrate --stp-home PATH --mag-home PATH [--rollback]
   mag version`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
@@ -59,12 +61,15 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if cmd == "add" || cmd == "del" || cmd == "list" {
 		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
 	}
-	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" {
+	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "migrate" {
 		return errors.New("unknown command, see mag --help")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	}
+	if cmd == "migrate" {
+		return migrate(args, out)
 	}
 	var name string
 	if (cmd == "auth" || cmd == "logout" || cmd == "status") && len(args) > 0 && args[0] != "--json" {
@@ -140,6 +145,22 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		return s.Client.Login(ctx, method, file)
 	}
 	return showStatus(ctx, m, cfg, name, asJSON, out)
+}
+
+func migrate(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	stp := flags.String("stp-home", "", "")
+	mag := flags.String("mag-home", "", "")
+	rollback := flags.Bool("rollback", false, "")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *stp == "" || *mag == "" {
+		return errors.New("use mag migrate --stp-home PATH --mag-home PATH [--rollback]")
+	}
+	if err := credential.Migrate(*stp, *mag, *rollback); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, "State transfer complete")
+	return err
 }
 
 type subscriptionReport struct {

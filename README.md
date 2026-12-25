@@ -62,15 +62,42 @@ groups:
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
 | `mag status [NAME] [--json]` | Show subscription usage and group readiness |
 | `mag run` | Validate subscriptions and serve configured groups |
+| `mag migrate --stp-home PATH --mag-home PATH [--rollback]` | Transfer offline state between STP and MAG |
 | `mag version` | Print version and revision |
 
-The old `add`, `del`, `list`, positional `run NAME` and listener flags are removed. Declare the existing subscription name in YAML, set the server options there and use `mag run`. Existing STP state requires the separate migration before use with MAG. Stop the old server and back up state before migration. `logout` deletes credentials, so use it only when they are no longer needed. Back up the entire state directory securely before changing a deployment.
+The old `add`, `del`, `list`, positional `run NAME` and listener flags are removed. Declare the existing subscription name in YAML, set the server options there and use `mag run`. `logout` deletes stored credentials. See [Migrate from STP](#migrate-from-stp) to reuse existing sign-ins and conversation bindings.
 
 File import leaves the source unchanged. Import a session you control and stop other clients from refreshing the same session. Two independent applications rotating one refresh token can invalidate each other. Device and browser login invoke `codex login` in an isolated temporary home. API-key-only files and FedRAMP workspaces are unsupported.
 
 While `mag run` is active, it renews subscription credentials in the background, including when no inference requests arrive. A token with two to three minutes remaining at startup is renewed promptly after the listener starts. Renewal is planned five minutes before expiry with up to 30 seconds of jitter. For newly issued short-lived tokens, the lead is capped at half their remaining lifetime. Requests still trigger renewal when a token has at most one minute remaining. Transient renewal failures retry with backoff from five seconds up to five minutes and honor the provider's `Retry-After` guidance. Renewal cannot recover revoked or invalid credentials. Stop MAG and sign in again for the affected subscription when that happens.
 
 Keep the state directory writable and persistent so rotated credentials survive restarts. Background renewal runs only while MAG is running and depends on provider availability. Long outages, stale backups, revoked sessions or another client rotating the same session can require a new login. Separate groups sharing a subscription use the same credentials.
+
+## Migrate from STP
+
+1. Stop STP and MAG, including any service or container that can restart them. Wait for in-flight requests and token refresh to finish. Stop other clients sharing a copy of the same refresh token. Keep both services stopped until the command reports completion.
+2. Back up the STP configuration and full state directory with ownership and permissions in encrypted storage. For keyring accounts, also back up the corresponding `stp` entries using your keyring's protected backup procedure. Keep the backup private and use the same OS user and unlocked keyring for migration.
+3. Use the exact absolute state paths seen by the binaries. The initial MAG directory must be unused, and its parent must exist. Use private state directories on local filesystems that support advisory locks and atomic path exchange, such as APFS or ext4. Run the command from the OS environment where those state paths and, if applicable, the keyring are available.
+
+   ```sh
+   mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag
+   ```
+
+4. Keep subscription and group names in the MAG configuration so existing bindings still resolve. Update any `STP_*` environment settings to their `MAG_*` equivalents. Point `MAG_HOME` at the destination and run `mag status` with that configuration before starting `mag run`. Confirm that all expected subscriptions are ready and an existing conversation continues with its bound account.
+
+The command transfers named credentials and persistent bindings offline. It preserves existing file or keyring storage per subscription and verifies staged credentials before publishing them and retiring old entries. It refuses live account locks and conflicting destination state. The retired root keeps its lock directory and a small file at `credentials` that prevents the old service from opening the store. Keep both roots and their `.mag-transfer.*` files for restart recovery and rollback.
+
+If the command fails or is interrupted, keep both services stopped. Resolve the reported error and repeat the same command with the same roots and direction. An interrupted migration can temporarily fence both roots. A completed command can be repeated after MAG has refreshed credentials without reverting them.
+
+### Roll back to STP
+
+Stop MAG and disable automatic restarts. Wait for in-flight requests and renewal to finish. Keep STP stopped and take a protected backup of the current MAG state and keyring entries. Run the same command with `--rollback`.
+
+```sh
+mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag --rollback
+```
+
+Rollback publishes the current MAG credentials and bindings to STP, including tokens rotated since cutover. Use the original STP binary and configuration, set `STP_HOME` to the STP root, and check `stp status` before restarting. A pre-migration backup may contain a refresh token that has already rotated. Recover an interrupted rollback by rerunning the rollback command against the same roots.
 
 ## Connect Codex
 
@@ -109,7 +136,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership. Existing STP installations require the separate migration before their state can be used by MAG.
+The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership. To reuse STP state, follow [Migrate from STP](#migrate-from-stp) before starting MAG.
 
 For backup, stop MAG, save the whole data directory in encrypted storage with ownership and permissions, then restart it. For restore, stop every instance using those sessions before restoring. An old backup can contain a refresh token that has since rotated and require a new login.
 
