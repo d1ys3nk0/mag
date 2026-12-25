@@ -75,7 +75,7 @@ Keep the state directory writable and persistent so rotated credentials survive 
 
 ## Migrate from STP
 
-1. Stop STP and MAG, including any service or container that can restart them. Wait for in-flight requests and token refresh to finish. Stop other clients sharing a copy of the same refresh token. Keep both services stopped until the command reports completion.
+1. Stop STP and MAG, including any service or container that can restart them. Wait for in-flight requests and token refresh to finish. Stop every command that can write state, including `auth`, `logout` and `status`. Stop other clients sharing a copy of the same refresh token. Keep both services stopped until the command reports completion.
 2. Back up the STP configuration and full state directory with ownership and permissions in encrypted storage. For keyring accounts, also back up the corresponding `stp` entries using your keyring's protected backup procedure. Keep the backup private and use the same OS user and unlocked keyring for migration.
 3. Use the exact absolute state paths seen by the binaries. The initial MAG directory must be unused, and its parent must exist. Use private state directories on local filesystems that support advisory locks and atomic path exchange, such as APFS or ext4. Run the command from the OS environment where those state paths and, if applicable, the keyring are available.
 
@@ -91,7 +91,7 @@ If the command fails or is interrupted, keep both services stopped. Resolve the 
 
 ### Roll back to STP
 
-Stop MAG and disable automatic restarts. Wait for in-flight requests and renewal to finish. Keep STP stopped and take a protected backup of the current MAG state and keyring entries. Run the same command with `--rollback`.
+Stop MAG and disable automatic restarts. Wait for in-flight requests and renewal to finish, and stop all state-writing CLI commands. Keep STP stopped and take a protected backup of the current MAG state and keyring entries. Run the same command with `--rollback`.
 
 ```sh
 mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag --rollback

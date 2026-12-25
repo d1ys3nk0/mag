@@ -232,3 +232,71 @@ func TestMigrationPreservesModesAcrossImmediateRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationResumesAfterLockNamespaceExchange(t *testing.T) {
+	stp, mag := migrationHomes(t)
+	seed(t, stp, "file", "synthetic original")
+	staged := filepath.Join(stp, ".mag-transfer-locks")
+	if err := os.Mkdir(staged, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(staged, "new-account.lock")
+	f, err := os.Create(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	original, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stp, "locks"), []byte("State offline for STP/MAG transfer\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := credential.Migrate(stp, mag, false); err == nil {
+		t.Fatal("migration accepted a held lock in the exchanged namespace")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := credential.Migrate(stp, mag, false); err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := os.Stat(filepath.Join(stp, "locks", "new-account.lock"))
+	if err != nil || !os.SameFile(original, preserved) {
+		t.Fatalf("lock inode changed: %v", err)
+	}
+	assertCredential(t, mag, "synthetic original")
+}
+
+func TestMigrationResumesPublishedJournalWithoutReplayingSnapshot(t *testing.T) {
+	stp, mag := migrationHomes(t)
+	seed(t, stp, "file", "synthetic original")
+	if err := credential.Migrate(stp, mag, false); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, mag, "file", "synthetic rotated")
+	snapshot := filepath.Join(stp, ".mag-transfer-source")
+	if err := os.Mkdir(snapshot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		".mag-transfer.json":                `{"Rollback":false,"Phase":"published"}`,
+		".mag-transfer-source/work.backend": "file",
+		".mag-transfer-source/work.json":    "synthetic original",
+	} {
+		if err := os.WriteFile(filepath.Join(stp, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := credential.Migrate(stp, mag, false); err != nil {
+		t.Fatal(err)
+	}
+	assertCredential(t, mag, "synthetic rotated")
+	if _, err := os.Stat(snapshot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published source snapshot was not retired: %v", err)
+	}
+}

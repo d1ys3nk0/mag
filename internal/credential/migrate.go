@@ -21,6 +21,7 @@ const (
 	migrationPeer = ".mag-transfer.peer"
 	migrationLog  = ".mag-transfer.json"
 	sourceStage   = ".mag-transfer-source"
+	lockStage     = ".mag-transfer-locks"
 	targetStage   = ".mag-transfer-target"
 	affinityStage = ".mag-transfer-affinity"
 	migrationTemp = ".mag-transfer-tmp-"
@@ -47,7 +48,7 @@ type accountTransfer struct {
 
 // Migrate transfers one stopped state root to the other. The legacy and current
 // binaries agree on per-account locks and refuse a regular file at credentials.
-func Migrate(stp, mag string, rollback bool) error {
+func Migrate(stp, mag string, rollback bool) (result error) {
 	stp, mag, err := migrationRoots(stp, mag)
 	if err != nil {
 		return err
@@ -63,6 +64,18 @@ func Migrate(stp, mag string, rollback bool) error {
 	slices.Sort(roots)
 	for _, root := range roots {
 		if err := held.take(filepath.Join(root, migrationLock)); err != nil {
+			return err
+		}
+	}
+	// Exchange each lock directory before listing its files. Legacy processes
+	// opening a new lock by name now fail, and existing descriptors still
+	// address the same lock inodes in the staged directory.
+	for _, root := range roots {
+		defer func() { result = errors.Join(result, restoreLockNamespace(root)) }()
+		if err := fenceLockNamespace(root); err != nil {
+			return err
+		}
+		if err := lockAccounts(&held, filepath.Join(root, lockStage)); err != nil {
 			return err
 		}
 	}
@@ -105,23 +118,18 @@ func Migrate(stp, mag string, rollback bool) error {
 		return err
 	}
 	if log.Phase == "published" {
-		if err := lockAccounts(&held, src, dst, nil); err != nil {
+		// The previous run may have published the journal without syncing
+		// its directory. Establish durability before retiring source data.
+		if err := syncDirectory(filepath.Dir(logPath)); err != nil {
 			return err
 		}
 		return finishTransfer(src, dst, logPath, log)
-	}
-	names, err := accountNames(snapshot)
-	if err != nil {
-		return err
-	}
-	if err := lockAccounts(&held, src, dst, names); err != nil {
-		return err
 	}
 	if log.Phase == "" || log.Phase == "complete" {
 		if err := checkDestination(dst, log.Phase == "complete"); err != nil {
 			return err
 		}
-		// Read again under the locks before accepting a new transaction.
+		// Validate the source under the locks before accepting a transaction.
 		names, err := accountNames(snapshot)
 		if err != nil {
 			return err
@@ -176,11 +184,12 @@ func migrationRoots(stp, mag string) (string, string, error) {
 	if stpReal == "/" || magReal == "/" || overlap(stpReal, magReal) || overlap(magReal, stpReal) {
 		return "", "", errors.New("STP and MAG roots must be distinct and non-nested")
 	}
-	if err := os.Mkdir(mag, 0700); err == nil {
-		if err := syncDirectory(magParent); err != nil {
+	if err := os.Mkdir(mag, 0700); err != nil {
+		if _, err := directory(mag); err != nil {
 			return "", "", err
 		}
-	} else if _, err := directory(mag); err != nil {
+	}
+	if err := syncDirectory(magParent); err != nil {
 		return "", "", err
 	}
 	return stp, mag, nil
@@ -218,29 +227,52 @@ func (l lockSet) close() {
 	}
 }
 
-func lockAccounts(held *lockSet, src, dst stateRoot, names []string) error {
-	for _, r := range []stateRoot{src, dst} {
-		path := r.at("locks")
-		if err := os.Mkdir(path, 0700); err != nil {
-			if _, err := directory(path); err != nil {
-				return err
-			}
-		}
-		entries, err := os.ReadDir(path)
-		if err != nil {
+func fenceLockNamespace(root string) error {
+	active, staged := filepath.Join(root, "locks"), filepath.Join(root, lockStage)
+	if !isFence(active) {
+		if err := makeStage(active); err != nil {
 			return err
 		}
-		locked := map[string]bool{}
-		for _, name := range names {
-			locked[name] = true
+		if err := putOnce(staged, []byte(fenceText), 0600); err != nil {
+			return err
 		}
-		for _, entry := range entries {
-			if name, ok := strings.CutSuffix(entry.Name(), ".lock"); ok && migrationName.MatchString(name) {
-				locked[name] = true
-			}
+		if err := exchangePaths(active, staged); err != nil {
+			return err
 		}
-		for name := range locked {
-			if err := held.take(filepath.Join(path, name+".lock")); err != nil {
+	}
+	return syncDirectory(root)
+}
+
+func restoreLockNamespace(root string) error {
+	active, staged := filepath.Join(root, "locks"), filepath.Join(root, lockStage)
+	if isFence(active) {
+		if _, err := directory(staged); err != nil {
+			return err
+		}
+		if err := exchangePaths(active, staged); err != nil {
+			return err
+		}
+	}
+	if !isFence(staged) {
+		return nil
+	}
+	if err := os.Remove(staged); err != nil {
+		return err
+	}
+	return syncDirectory(root)
+}
+
+func lockAccounts(held *lockSet, path string) error {
+	if _, err := directory(path); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if name, ok := strings.CutSuffix(entry.Name(), ".lock"); ok && migrationName.MatchString(name) {
+			if err := held.take(filepath.Join(path, entry.Name())); err != nil {
 				return err
 			}
 		}
@@ -320,7 +352,7 @@ func checkDestination(dst stateRoot, returning bool) error {
 			continue
 		}
 		switch entry.Name() {
-		case "locks", migrationLock, migrationPeer:
+		case "locks", lockStage, migrationLock, migrationPeer:
 		case "credentials":
 			if !returning || !isFence(dst.at("credentials")) {
 				return errors.New("destination already has credential state")
