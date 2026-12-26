@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -126,6 +127,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models)
 		return
 	}
+	var upgraded *upgradeBody
 	p := &httputil.ReverseProxy{
 		Transport:     h.transport,
 		FlushInterval: -1,
@@ -155,6 +157,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			response.Trailer.Del("Set-Cookie")
 			if response.StatusCode != http.StatusSwitchingProtocols {
 				response.Body = &filteredTrailers{ReadCloser: response.Body, trailer: response.Trailer}
+			} else if body, ok := response.Body.(io.ReadWriteCloser); ok {
+				upgraded = &upgradeBody{ReadWriteCloser: body}
+				response.Body = upgraded
 			}
 			if response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
@@ -177,7 +182,32 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "mag: upstream unavailable", http.StatusBadGateway)
 		},
 	}
+	// ReverseProxy closes the upgraded backend in a separate goroutine.
+	// Wait for that same close before returning to the admission gate.
+	defer func() {
+		if upgraded != nil {
+			_ = upgraded.Close()
+		}
+	}()
 	p.ServeHTTP(w, r)
+}
+
+type upgradeBody struct {
+	io.ReadWriteCloser
+	once sync.Once
+	err  error
+}
+
+func (b *upgradeBody) Close() error {
+	b.once.Do(func() { b.err = b.ReadWriteCloser.Close() })
+	return b.err
+}
+
+func (b *upgradeBody) CloseWrite() error {
+	if body, ok := b.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return body.CloseWrite()
+	}
+	return http.ErrNotSupported
 }
 
 func validKey(headers []string, key string) bool {

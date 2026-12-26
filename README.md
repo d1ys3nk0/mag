@@ -78,7 +78,7 @@ Keep the state directory writable and persistent so rotated credentials survive 
 
 ## Manage client keys
 
-Use the same `MAG_HOME` and OS user as the service. Create keys with the server running or stopped, even before signing in to ChatGPT. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
+Use the same MAG release for the CLI and the server, with the same `MAG_HOME` and OS user. Stop MAG before replacing the server and CLI together during an upgrade. Create keys with the server running or stopped, even before signing in to ChatGPT. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
 
 ```sh
 mag --config ./config.yaml keys create --name "LiteLLM service" --group employees
@@ -161,6 +161,13 @@ docker compose logs -f
 ```
 
 The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership. To reuse STP state, follow [Migrate from STP](#migrate-from-stp) before starting MAG.
+
+To list or revoke keys in a running Compose service, use the installed binary in the container.
+
+```sh
+docker compose exec -T mag /mag keys list
+docker compose exec -T mag /mag keys revoke ID
+```
 
 For backup, stop MAG, save the whole data directory in encrypted storage with ownership and permissions, then restart it. For restore, stop every instance using those sessions before restoring. An old backup can contain a refresh token that has since rotated and require a new login.
 

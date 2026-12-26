@@ -220,3 +220,50 @@ func TestIdleWebSocketsStopOnServerContextCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestRestrictedCancellationClosesHeldUpgrade(t *testing.T) {
+	entered, closed := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(closed)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	handler := proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, Models: allowedModel("allowed"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer server.Close()
+	go func() {
+		c, response, _ := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+		if response != nil {
+			response.Body.Close()
+		}
+		if c != nil {
+			c.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive the upgrade")
+	}
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy waited on upstream upgrade after cancellation")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream upgrade connection remained open")
+	}
+}

@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,7 +31,31 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		headers[name] = append([]string(nil), values...)
 	}
 	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 10 * time.Second, Subprotocols: websocket.Subprotocols(r)}
-	upstream, response, err := dialer.DialContext(r.Context(), destination.String(), headers)
+	requestCtx := r.Context()
+	var waitForDialClose func()
+	dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// Gorilla's timeout context ends even on a successful upgrade.
+		// The raw socket must instead follow the request during and after negotiation.
+		closed := make(chan struct{})
+		stop := context.AfterFunc(requestCtx, func() {
+			_ = conn.Close()
+			close(closed)
+		})
+		waitForDialClose = func() {
+			if !stop() {
+				<-closed
+			}
+		}
+		return conn, nil
+	}
+	upstream, response, err := dialer.DialContext(requestCtx, destination.String(), headers)
+	if waitForDialClose != nil {
+		defer waitForDialClose()
+	}
 	if err != nil {
 		if response != nil {
 			defer response.Body.Close()
