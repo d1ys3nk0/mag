@@ -267,3 +267,55 @@ func TestRestrictedCancellationClosesHeldUpgrade(t *testing.T) {
 		t.Fatal("upstream upgrade connection remained open")
 	}
 }
+
+func TestDeferredWebSocketSelectsFromPrewarm(t *testing.T) {
+	const payload = `{"type":"response.create", "model":"allowed","generate":false,"client_metadata":{"thread_id":"thread","session_id":"session"}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		kind, data, err := c.ReadMessage()
+		if err != nil || string(data) != payload {
+			t.Error("original prewarm did not arrive")
+			return
+		}
+		_ = c.WriteMessage(kind, data)
+		_, _, err = c.ReadMessage()
+		if err == nil {
+			t.Error("unexpected second message upstream")
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL + "/responses")
+	server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, Models: allowedModel("allowed"), DeferredWebSocket: true, Select: func(ctx context.Context, headers http.Header) (proxy.Source, int) {
+			if headers.Get("Thread-Id") != "thread" || headers.Get("Session-Id") != "session" {
+				return nil, http.StatusBadRequest
+			}
+			return source{target}, 0
+		}}, 0
+	}, ""))
+	defer server.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/group/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := client.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, err := client.ReadMessage(); err != nil || string(data) != payload {
+		t.Fatalf("prewarm relay failed: %v", err)
+	}
+	conflict := strings.Replace(payload, `"thread"`, `"different"`, 1)
+	if err := client.WriteMessage(websocket.TextMessage, []byte(conflict)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected identity conflict close: %v", err)
+	}
+}

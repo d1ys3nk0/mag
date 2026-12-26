@@ -74,7 +74,7 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	if code != 0 {
 		return proxy.Route{}, code
 	}
-	route := proxy.Route{Path: normalized, Target: target, Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
+	route := proxy.Route{Path: normalized, Target: target, DeferredWebSocket: len(g.Subscriptions) > 1, Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
 		return r.selectSource(ctx, group, g, normalized, h)
 	}}
 	if g.Models != nil {

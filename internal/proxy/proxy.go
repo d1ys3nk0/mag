@@ -40,10 +40,12 @@ func New(source Source, key string) http.Handler {
 
 // Route describes a validated route and its subscription selection.
 type Route struct {
-	Path   string
-	Target *url.URL
-	Models interface{ Allows(string) bool }
-	Select func(context.Context, http.Header) (Source, int)
+	// DeferredWebSocket permits canonical first-frame identity for a pooled upgrade.
+	DeferredWebSocket bool
+	Path              string
+	Target            *url.URL
+	Models            interface{ Allows(string) bool }
+	Select            func(context.Context, http.Header) (Source, int)
 }
 type Resolve func(method, path string) (Route, int)
 
@@ -95,36 +97,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if route.Select == nil {
-		http.Error(w, "mag: invalid route", http.StatusBadGateway)
+	if route.DeferredWebSocket && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		len(r.Header.Values("Thread-Id")) == 0 && len(r.Header.Values("Session-Id")) == 0 {
+		h.restrictedWebSocket(w, r, target, nil, nil, 0, route.Models, &route)
 		return
 	}
-	source, status := route.Select(r.Context(), r.Header.Clone())
+	source, auth, generation, status := authorizeRoute(r.Context(), route, r.Header)
 	if status != 0 {
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
-	if source == nil {
-		http.Error(w, "mag: invalid source", http.StatusBadGateway)
-		return
-	}
-	auth, generation, err := source.Authorization(r.Context())
-	if err != nil {
-		http.Error(w, "mag: authorization unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if len(auth.Values("Authorization")) != 1 || auth.Get("Authorization") == "" {
-		http.Error(w, "mag: authorization unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if requested := r.Header.Values("Chatgpt-Account-Id"); len(requested) > 0 {
-		if len(requested) != 1 || requested[0] != auth.Get("Chatgpt-Account-Id") {
-			http.Error(w, "mag: conflicting account", http.StatusBadRequest)
-			return
-		}
-	}
 	if route.Models != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models)
+		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models, nil)
 		return
 	}
 	var upgraded *upgradeBody
@@ -243,4 +227,29 @@ func notifyUnavailable(source Source) {
 	if observer, ok := source.(interface{ Unavailable() }); ok {
 		observer.Unavailable()
 	}
+}
+
+func authorizeRoute(ctx context.Context, route Route, headers http.Header) (Source, http.Header, uint64, int) {
+	if ctx.Err() != nil {
+		return nil, nil, 0, http.StatusServiceUnavailable
+	}
+	if route.Select == nil {
+		return nil, nil, 0, http.StatusBadGateway
+	}
+	source, status := route.Select(ctx, headers.Clone())
+	if status != 0 {
+		return nil, nil, 0, status
+	}
+	if source == nil {
+		return nil, nil, 0, http.StatusBadGateway
+	}
+	auth, generation, err := source.Authorization(ctx)
+	if err != nil || len(auth.Values("Authorization")) != 1 || auth.Get("Authorization") == "" {
+		return nil, nil, 0, http.StatusServiceUnavailable
+	}
+	if requested := headers.Values("Chatgpt-Account-Id"); len(requested) > 0 &&
+		(len(requested) != 1 || requested[0] != auth.Get("Chatgpt-Account-Id")) {
+		return nil, nil, 0, http.StatusBadRequest
+	}
+	return source, auth, generation, 0
 }

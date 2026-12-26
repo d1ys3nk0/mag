@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,7 +15,57 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, models modelPolicy) {
+func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, models modelPolicy, deferred *Route) {
+	var client *websocket.Conn
+	var first []byte
+	var identity frameIdentity
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	if deferred != nil {
+		if len(websocket.Subprotocols(r)) != 0 {
+			http.Error(w, "mag: unsupported deferred upgrade subprotocol", http.StatusBadRequest)
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		var err error
+		client, err = upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		stop := context.AfterFunc(r.Context(), func() { _ = client.Close() })
+		defer stop()
+		client.SetReadLimit(maxPayload)
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		kind, payload, err := client.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = client.SetReadDeadline(time.Time{})
+		typ, valid := fieldString(payload, "type")
+		identity, err = readFrameIdentity(payload)
+		if kind != websocket.TextMessage || !valid || typ != "response.create" || err != nil ||
+			(identity.thread == "" && identity.session == "") || !allowsFrameModel(payload, models) {
+			closeWebSocketPolicy(client, "invalid initial response.create")
+			return
+		}
+		selectionHeaders := r.Header.Clone()
+		selectionHeaders.Set("Thread-Id", identity.thread)
+		selectionHeaders.Set("Session-Id", identity.session)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		var status int
+		source, auth, generation, status = authorizeRoute(ctx, *deferred, selectionHeaders)
+		cancel()
+		if status != 0 {
+			closeWebSocketPolicy(client, http.StatusText(status))
+			return
+		}
+		first = payload
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	destination := *target
 	if destination.Scheme == "https" {
 		destination.Scheme = "wss"
@@ -65,6 +118,10 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			if response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
+			if deferred != nil {
+				closeWebSocketPolicy(client, "upstream upgrade refused")
+				return
+			}
 			for name, values := range response.Header {
 				if !strings.EqualFold(name, "Set-Cookie") && !strings.EqualFold(name, "Connection") && !strings.EqualFold(name, "Upgrade") {
 					for _, value := range values {
@@ -80,17 +137,22 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 		notifyUnavailable(source)
+		if deferred != nil {
+			closeWebSocketPolicy(client, "upstream unavailable")
+			return
+		}
 		http.Error(w, "mag: upstream unavailable", http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	if protocol := upstream.Subprotocol(); protocol != "" {
-		upgrader.Subprotocols = []string{protocol}
-	}
-	client, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
+	if client == nil {
+		if protocol := upstream.Subprotocol(); protocol != "" {
+			upgrader.Subprotocols = []string{protocol}
+		}
+		client, err = upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
 	}
 	defer client.Close()
 	stopClose := context.AfterFunc(r.Context(), func() {
@@ -99,6 +161,13 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	})
 	defer stopClose()
 	client.SetReadLimit(maxPayload)
+	if first != nil {
+		_ = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := upstream.WriteMessage(websocket.TextMessage, first); err != nil {
+			return
+		}
+		_ = upstream.SetWriteDeadline(time.Time{})
+	}
 	// Control writes are safe concurrently with the one data writer per connection.
 	relayControls := func(from, to *websocket.Conn) {
 		from.SetPingHandler(func(data string) error {
@@ -142,9 +211,16 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			break
 		}
 		if typ == "response.create" {
-			model, valid := fieldString(payload, "model")
-			if !valid || model == "" || !models.Allows(model) {
+			if !allowsFrameModel(payload, models) {
 				_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "model denied"), time.Now().Add(time.Second))
+				break
+			}
+		}
+		if deferred != nil && typ == "response.create" {
+			next, err := readFrameIdentity(payload)
+			if err != nil || (next.thread != "" && next.thread != identity.thread) ||
+				(next.session != "" && next.session != identity.session) {
+				closeWebSocketPolicy(client, "conflicting conversation identity")
 				break
 			}
 		}
@@ -156,3 +232,63 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	_ = client.Close()
 	<-done
 }
+
+func closeWebSocketPolicy(client *websocket.Conn, text string) {
+	_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, text), time.Now().Add(time.Second))
+}
+
+func allowsFrameModel(payload []byte, models modelPolicy) bool {
+	if models == nil {
+		return true
+	}
+	model, valid := fieldString(payload, "model")
+	return valid && model != "" && models.Allows(model)
+}
+
+type frameIdentity struct{ thread, session string }
+
+func readFrameIdentity(payload []byte) (frameIdentity, error) {
+	// The message type check validates the outer object and trailing bytes.
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if _, err := dec.Token(); err != nil {
+		return frameIdentity{}, err
+	}
+	var metadata json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return frameIdentity{}, err
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return frameIdentity{}, err
+		}
+		if key == "client_metadata" {
+			if metadata != nil {
+				return frameIdentity{}, errFrameIdentity
+			}
+			metadata = raw
+		}
+	}
+	if metadata == nil {
+		return frameIdentity{}, nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(metadata, &fields) != nil || fields == nil {
+		return frameIdentity{}, errFrameIdentity
+	}
+	var id frameIdentity
+	for key, dst := range map[string]*string{"thread_id": &id.thread, "session_id": &id.session} {
+		if _, exists := fields[key]; !exists {
+			continue
+		}
+		value, ok := fieldString(metadata, key)
+		if !ok || strings.TrimSpace(value) != value || value == "" || len(value) > 1024 {
+			return frameIdentity{}, errFrameIdentity
+		}
+		*dst = value
+	}
+	return id, nil
+}
+
+var errFrameIdentity = errors.New("invalid conversation metadata")
