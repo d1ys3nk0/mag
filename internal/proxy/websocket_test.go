@@ -319,3 +319,77 @@ func TestDeferredWebSocketSelectsFromPrewarm(t *testing.T) {
 		t.Fatalf("expected identity conflict close: %v", err)
 	}
 }
+
+func TestDeferredWebSocketCancellationBeforeSelection(t *testing.T) {
+	target, _ := url.Parse("http://127.0.0.1:1/responses")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan struct{})
+	handler := proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{
+			Path: "/v1/responses", Target: target, DeferredWebSocket: true,
+			Select: func(context.Context, http.Header) (proxy.Source, int) {
+				t.Error("selected a subscription before receiving a valid first frame")
+				return nil, http.StatusBadRequest
+			},
+		}, 0
+	}, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer server.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/group/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("canceled first-frame wait blocked handler completion")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := client.ReadMessage(); err == nil {
+		t.Fatal("canceled downstream socket remained open")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("handler finished before the downstream socket closed")
+	}
+}
+
+func TestDeferredWebSocketRejectsInvalidInitialFrameBeforeSelection(t *testing.T) {
+	target, _ := url.Parse("http://127.0.0.1:1/responses")
+	server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{
+			Path: "/v1/responses", Target: target, DeferredWebSocket: true, Models: allowedModel("allowed"),
+			Select: func(context.Context, http.Header) (proxy.Source, int) {
+				t.Error("selected a subscription for a rejected frame")
+				return nil, http.StatusBadRequest
+			},
+		}, 0
+	}, ""))
+	defer server.Close()
+	for _, tc := range []struct{ name, payload string }{
+		{"missing identity", `{"type":"response.create","model":"allowed"}`},
+		{"duplicate metadata", `{"type":"response.create","model":"allowed","client_metadata":{"thread_id":"a"},"client_metadata":{"thread_id":"a"}}`},
+		{"duplicate thread", `{"type":"response.create","model":"allowed","client_metadata":{"thread_id":"a","thread_id":"b"}}`},
+		{"denied model", `{"type":"response.create","model":"denied","client_metadata":{"thread_id":"a"}}`},
+		{"wrong type", `{"type":"response.cancel","model":"allowed","client_metadata":{"thread_id":"a"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/group/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			_ = client.SetReadDeadline(time.Now().Add(time.Second))
+			if err := client.WriteMessage(websocket.TextMessage, []byte(tc.payload)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("expected policy close: %v", err)
+			}
+		})
+	}
+}
