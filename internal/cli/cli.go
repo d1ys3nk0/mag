@@ -25,6 +25,9 @@ const usage = `Usage:
   mag [--config PATH] auth NAME (--web | --device | --file PATH)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
+  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...]
+  mag keys list
+  mag keys revoke ID
   mag migrate --stp-home PATH --mag-home PATH [--rollback]
   mag version`
 
@@ -61,12 +64,15 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if cmd == "add" || cmd == "del" || cmd == "list" {
 		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
 	}
-	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "migrate" {
+	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "migrate" && cmd != "keys" {
 		return errors.New("unknown command, see mag --help")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	}
+	if cmd == "keys" {
+		return keys(configPath, args, out)
 	}
 	if cmd == "migrate" {
 		return migrate(args, out)

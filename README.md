@@ -61,6 +61,9 @@ groups:
 | `mag auth NAME --file ./auth.json` | Import a copy of a managed Codex ChatGPT session |
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
 | `mag status [NAME] [--json]` | Show subscription usage and group readiness |
+| `mag keys create --name NAME --group GROUP` | Issue a scoped client key and print its secret once |
+| `mag keys list` | List key IDs, names and scopes |
+| `mag keys revoke ID` | Remove a client key from the registry |
 | `mag run` | Validate subscriptions and serve configured groups |
 | `mag migrate --stp-home PATH --mag-home PATH [--rollback]` | Transfer offline state between STP and MAG |
 | `mag version` | Print version and revision |
@@ -72,6 +75,21 @@ File import leaves the source unchanged. Import a session you control and stop o
 While `mag run` is active, it renews subscription credentials in the background, including when no inference requests arrive. A token with two to three minutes remaining at startup is renewed promptly after the listener starts. Renewal is planned five minutes before expiry with up to 30 seconds of jitter. For newly issued short-lived tokens, the lead is capped at half their remaining lifetime. Requests still trigger renewal when a token has at most one minute remaining. Transient renewal failures retry with backoff from five seconds up to five minutes and honor the provider's `Retry-After` guidance. Renewal cannot recover revoked or invalid credentials. Stop MAG and sign in again for the affected subscription when that happens.
 
 Keep the state directory writable and persistent so rotated credentials survive restarts. Background renewal runs only while MAG is running and depends on provider availability. Long outages, stale backups, revoked sessions or another client rotating the same session can require a new login. Separate groups sharing a subscription use the same credentials.
+
+## Manage client keys
+
+Use the same `MAG_HOME` and OS user as the service. Create keys with the server running or stopped, even before signing in to ChatGPT. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
+
+```sh
+mag --config ./config.yaml keys create --name "LiteLLM service" --group employees
+mag --config ./config.yaml keys create --name "Operator" --group personal
+mag keys list
+mag keys revoke ID
+```
+
+Creation prints JSON with the key ID, name, groups and secret. Capture the secret directly into protected storage. Listing returns JSON with only IDs, names and groups. Replace a lost key by creating a new one and revoking the old ID. For routine rotation, install the replacement in the client before revoking the previous ID. If the command reports an error after saving, inspect the list before retrying.
+
+The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials. On this version of MAG, listener authentication still uses the configuration described under [Client authentication and storage](#client-authentication-and-storage).
 
 ## Migrate from STP
 

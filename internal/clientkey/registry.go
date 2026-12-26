@@ -1,0 +1,207 @@
+// Package clientkey stores scoped MAG client keys independently of subscription credentials.
+package clientkey
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode"
+)
+
+const registryFile = "client-keys.json"
+
+type Registry struct {
+	root string
+}
+
+// Open retains the state directory, with no cached grant or open file.
+func Open(root string) Registry { return Registry{root: root} }
+
+type Key struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Groups []string `json:"groups"`
+}
+
+type record struct {
+	Key
+	Hash string `json:"sha256"`
+}
+
+func (r Registry) Create(name string, groups []string) (Key, string, error) {
+	name = strings.TrimSpace(name)
+	groups = slices.Clone(groups)
+	slices.Sort(groups)
+	key := Key{ID: rand.Text(), Name: name, Groups: groups}
+	if !validKey(key) {
+		return Key{}, "", errors.New("key requires a nonempty name and unique group scopes")
+	}
+	var entropy [32]byte
+	rand.Read(entropy[:])
+	secret := "mag_" + key.ID + "." + hex.EncodeToString(entropy[:])
+	hash := sha256.Sum256([]byte(secret))
+	err := r.update(func(records []record) ([]record, error) {
+		for _, existing := range records {
+			if existing.ID == key.ID {
+				return nil, errors.New("duplicate key ID; retry creation")
+			}
+		}
+		return append(records, record{Key: key, Hash: hex.EncodeToString(hash[:])}), nil
+	})
+	if err != nil {
+		return Key{}, "", err
+	}
+	return key, secret, nil
+}
+
+func (r Registry) List() ([]Key, error) {
+	records, err := r.load()
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]Key, 0, len(records))
+	for _, record := range records {
+		keys = append(keys, record.Key)
+	}
+	return keys, nil
+}
+
+func (r Registry) Revoke(id string) error {
+	return r.update(func(records []record) ([]record, error) {
+		for i, record := range records {
+			if record.ID == id {
+				return slices.Delete(records, i, i+1), nil
+			}
+		}
+		return nil, errors.New("key ID not found")
+	})
+}
+
+// Authorize checks the latest published state. An empty ID always means denial,
+// including when err reports unavailable or invalid state. The caller must also
+// verify that the requested group is configured on the running listener.
+func (r Registry) Authorize(secret, group string) (id string, err error) {
+	prefix, _, ok := strings.Cut(secret, ".")
+	if !ok || !strings.HasPrefix(prefix, "mag_") {
+		return "", nil
+	}
+	records, err := r.load()
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256([]byte(secret))
+	for _, record := range records {
+		if record.ID == strings.TrimPrefix(prefix, "mag_") &&
+			subtle.ConstantTimeCompare([]byte(record.Hash), []byte(hex.EncodeToString(hash[:]))) == 1 &&
+			slices.Contains(record.Groups, group) {
+			return record.ID, nil
+		}
+	}
+	return "", nil
+}
+
+func validKey(key Key) bool {
+	if key.ID == "" || strings.TrimSpace(key.Name) == "" || strings.ContainsFunc(key.Name, unicode.IsControl) || len(key.Groups) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(key.Groups))
+	for _, group := range key.Groups {
+		if group == "" || seen[group] {
+			return false
+		}
+		seen[group] = true
+	}
+	return true
+}
+
+func (r Registry) load() ([]record, error) {
+	path := filepath.Join(r.root, registryFile)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return []record{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("key registry must be an owner-only regular file")
+	}
+	invalid := errors.New("invalid key registry")
+	var records []record
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&records); err != nil || records == nil {
+		return nil, invalid
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, invalid
+	}
+	seen := make(map[string]bool, len(records))
+	for _, rec := range records {
+		decoded, err := hex.DecodeString(rec.Hash)
+		if !validKey(rec.Key) || seen[rec.ID] || err != nil || len(decoded) != sha256.Size {
+			return nil, invalid
+		}
+		seen[rec.ID] = true
+	}
+	return records, nil
+}
+
+func (r Registry) update(change func([]record) ([]record, error)) error {
+	lock, err := os.OpenFile(filepath.Join(r.root, registryFile+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	// Closing the lock descriptor releases it after publication and sync.
+	records, err := r.load()
+	if err != nil {
+		return err
+	}
+	records, err = change(records)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(r.root, ".client-keys-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := json.NewEncoder(f).Encode(records); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), filepath.Join(r.root, registryFile)); err != nil {
+		return err
+	}
+	dir, err := os.Open(r.root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
