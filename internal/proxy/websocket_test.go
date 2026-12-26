@@ -393,3 +393,88 @@ func TestDeferredWebSocketRejectsInvalidInitialFrameBeforeSelection(t *testing.T
 		})
 	}
 }
+
+func TestDeferredWebSocketHandlesPeerCloseWhileSelecting(t *testing.T) {
+	target, _ := url.Parse("http://127.0.0.1:1/responses")
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{
+			Path: "/v1/responses", Target: target, DeferredWebSocket: true,
+			Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					close(canceled)
+				case <-release:
+				}
+				return nil, http.StatusServiceUnavailable
+			},
+		}, 0
+	}, ""))
+	defer server.Close()
+	defer close(release)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/pool/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","client_metadata":{"thread_id":"thread"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("selector did not start")
+	}
+	_ = client.Close()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("selector did not observe downstream socket closure")
+	}
+}
+
+func TestDeferredWebSocketClosesWhileSelectorFinishes(t *testing.T) {
+	target, _ := url.Parse("http://127.0.0.1:1/responses")
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	handler := proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{
+			Path: "/v1/responses", Target: target, DeferredWebSocket: true,
+			Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
+				close(started)
+				<-release // Model an OAuth rotation that must finish durably.
+				return source{target}, 0
+			},
+		}, 0
+	}, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	defer close(release)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/pool/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(7 * time.Second))
+	if err := client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","client_metadata":{"thread_id":"thread"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("selector did not start")
+	}
+	if _, _, err := client.ReadMessage(); err == nil {
+		t.Fatal("late selection did not close the client")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("selector outlived the MAG client deadline")
+	}
+	select {
+	case <-finished:
+		t.Fatal("handler finished before the selector returned")
+	default:
+	}
+}

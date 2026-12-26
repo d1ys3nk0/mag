@@ -15,10 +15,14 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const deferredFrameTimeout = 5 * time.Second
+
 func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, models modelPolicy, deferred *Route) {
 	var client *websocket.Conn
 	var first []byte
 	var identity frameIdentity
+	var queued <-chan webSocketMessage
+	var relayReady chan struct{}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	if deferred != nil {
 		if len(websocket.Subprotocols(r)) != 0 {
@@ -37,7 +41,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		stop := context.AfterFunc(r.Context(), func() { _ = client.Close() })
 		defer stop()
 		client.SetReadLimit(maxPayload)
-		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = client.SetReadDeadline(time.Now().Add(deferredFrameTimeout))
 		kind, payload, err := client.ReadMessage()
 		if err != nil {
 			return
@@ -53,14 +57,39 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		selectionHeaders := r.Header.Clone()
 		selectionHeaders.Set("Thread-Id", identity.thread)
 		selectionHeaders.Set("Session-Id", identity.session)
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		requestCtx, cancelRequest := context.WithCancel(r.Context())
+		defer cancelRequest()
+		r = r.WithContext(requestCtx)
+		relayReady = make(chan struct{})
+		pending := make(chan webSocketMessage, 1)
+		readerDone := make(chan struct{})
+		go readDeferredWebSocket(requestCtx, client, pending, relayReady, readerDone, cancelRequest)
+		defer func() {
+			cancelRequest()
+			_ = client.Close()
+			<-readerDone
+		}()
+		queued = pending
+
+		ctx, cancel := context.WithTimeout(requestCtx, deferredFrameTimeout)
+		stopDeadline := context.AfterFunc(ctx, func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				_ = client.Close()
+			}
+		})
 		var status int
 		source, auth, generation, status = authorizeRoute(ctx, *deferred, selectionHeaders)
+		stopDeadline()
+		expired := ctx.Err() != nil
 		cancel()
+		if expired {
+			return
+		}
 		if status != 0 {
 			closeWebSocketPolicy(client, http.StatusText(status))
 			return
 		}
+
 		first = payload
 	}
 	if r.Context().Err() != nil {
@@ -145,6 +174,9 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		return
 	}
 	defer upstream.Close()
+	if r.Context().Err() != nil {
+		return
+	}
 	if client == nil {
 		if protocol := upstream.Subprotocol(); protocol != "" {
 			upgrader.Subprotocols = []string{protocol}
@@ -167,6 +199,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 		_ = upstream.SetWriteDeadline(time.Time{})
+		close(relayReady)
 	}
 	// Control writes are safe concurrently with the one data writer per connection.
 	relayControls := func(from, to *websocket.Conn) {
@@ -180,8 +213,10 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return to.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
 		})
 	}
-	relayControls(client, upstream)
-	relayControls(upstream, client)
+	if deferred == nil {
+		relayControls(client, upstream)
+		relayControls(upstream, client)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -197,10 +232,23 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		}
 	}()
 	for {
-		kind, payload, err := client.ReadMessage()
-		if err != nil {
-			break
+		var message webSocketMessage
+		if queued == nil {
+			kind, payload, err := client.ReadMessage()
+			if err != nil {
+				break
+			}
+			message = webSocketMessage{kind, payload}
+		} else {
+			select {
+			case <-r.Context().Done():
+			case message = <-queued:
+			}
+			if r.Context().Err() != nil {
+				break
+			}
 		}
+		kind, payload := message.kind, message.payload
 		if kind != websocket.TextMessage {
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "unsupported message"), time.Now().Add(time.Second))
 			break
@@ -231,6 +279,44 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	_ = upstream.Close()
 	_ = client.Close()
 	<-done
+}
+
+type webSocketMessage struct {
+	kind    int
+	payload []byte
+}
+
+// readDeferredWebSocket owns reads after the first frame, including while
+// selection and negotiation are in progress. One queued message allows a
+// follow-up without giving an idle preselection connection an unbounded queue.
+func readDeferredWebSocket(ctx context.Context, client *websocket.Conn, queued chan<- webSocketMessage, ready <-chan struct{}, done chan<- struct{}, cancel context.CancelFunc) {
+	defer close(done)
+	defer cancel()
+	for {
+		kind, payload, err := client.ReadMessage()
+		if err != nil {
+			return
+		}
+		message := webSocketMessage{kind, payload}
+		select {
+		case queued <- message:
+			continue
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ready:
+		default:
+			closeWebSocketPolicy(client, "too many messages before upstream connection")
+			return
+		}
+		select {
+		case queued <- message:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func closeWebSocketPolicy(client *websocket.Conn, text string) {

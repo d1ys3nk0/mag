@@ -3,16 +3,19 @@ package router_test
 import (
 	"context"
 	"errors"
-	"github.com/d1ys3nk0/mag/internal/proxy"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/affinity"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
@@ -466,5 +469,79 @@ func TestStopCredentialsWaitsForExchangeAndPreventsNewOnes(t *testing.T) {
 	<-done
 	if _, code := route.Select(context.Background(), nil); code != http.StatusServiceUnavailable {
 		t.Fatalf("after stop: %d", code)
+	}
+}
+
+func TestQueuedSelectionReturnsWhileEarlierSelectionIsHeld(t *testing.T) {
+	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 2)}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	held, release := context.WithCancel(t.Context())
+	defer release()
+	first := make(chan int, 1)
+	go func() { _, code := route.Select(held, http.Header{"Thread-Id": {"holder"}}); first <- code }()
+	select {
+	case <-c.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first selection did not acquire the router")
+	}
+	queued, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	second := make(chan int, 1)
+	go func() { _, code := route.Select(queued, http.Header{"Thread-Id": {"queued"}}); second <- code }()
+	select {
+	case code := <-second:
+		if code != http.StatusServiceUnavailable {
+			t.Fatal(code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled selection waited for the router holder")
+	}
+	release()
+	<-first
+	select {
+	case <-c.entered:
+		t.Fatal("canceled queued request invoked the provider")
+	default:
+	}
+}
+
+func TestSelectionDoesNotWaitForHeldAffinityFileAfterCancellation(t *testing.T) {
+	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": {"seed"}}); code != 0 {
+		t.Fatal(code)
+	}
+	locks, err := filepath.Glob(filepath.Join(reg.Root, "affinity", "group-*.lock"))
+	if err != nil || len(locks) != 1 {
+		t.Fatal("expected one persisted affinity lock")
+	}
+	lock, err := os.OpenFile(locks[0], os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	finished := make(chan int, 1)
+	go func() { _, code := route.Select(ctx, http.Header{"Thread-Id": {"queued"}}); finished <- code }()
+	select {
+	case code := <-finished:
+		if code != http.StatusServiceUnavailable {
+			t.Fatal(code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled selection waited for the external affinity lock")
+	}
+	select {
+	case <-c.entered:
+		t.Fatal("canceled selection invoked the provider")
+	default:
 	}
 }

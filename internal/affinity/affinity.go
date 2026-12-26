@@ -2,6 +2,7 @@
 package affinity
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 type Binding struct {
@@ -98,6 +100,14 @@ func hashID(kind, id string) string {
 // Reconcile atomically resolves or creates a binding and associates supplied identities.
 // selectBinding validates an existing binding or selects a new one when passed nil.
 func (s *Store) Reconcile(group, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
+	return s.ReconcileContext(context.Background(), group, thread, session, selectBinding)
+}
+
+// ReconcileContext stops canceled work while waiting for the group lock.
+func (s *Store) ReconcileContext(ctx context.Context, group, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
+	if err := ctx.Err(); err != nil {
+		return Binding{}, err
+	}
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return Binding{}, err
 	}
@@ -107,7 +117,7 @@ func (s *Store) Reconcile(group, thread, session string, selectBinding func(*Bin
 		return Binding{}, err
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err = lockGroup(ctx, int(lock.Fd())); err != nil {
 		return Binding{}, err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
@@ -170,6 +180,9 @@ func (s *Store) Reconcile(group, thread, session string, selectBinding func(*Bin
 			}
 			existing = &b
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Binding{}, err
 	}
 	b, err := selectBinding(existing)
 	if err != nil {
@@ -250,4 +263,26 @@ func writeGroup(dir, path string, doc groupBindings) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+func lockGroup(ctx context.Context, fd int) error {
+	if ctx.Done() == nil {
+		return syscall.Flock(fd, syscall.LOCK_EX)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
 }

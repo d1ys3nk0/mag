@@ -83,8 +83,13 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	return route, 0
 }
 func (r *Router) selectSource(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, int) {
-	r.mu.Lock()
+	if !r.lockSelection(ctx) {
+		return nil, http.StatusServiceUnavailable
+	}
 	defer r.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, http.StatusServiceUnavailable
+	}
 	thread, session := "", ""
 	if path != "/v1/models" {
 		for _, item := range []struct {
@@ -109,7 +114,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 	}
 	var selected proxy.Source
 	status := 0
-	_, err := r.bindings.Reconcile(group, thread, session, func(existing *affinity.Binding) (affinity.Binding, error) {
+	_, err := r.bindings.ReconcileContext(ctx, group, thread, session, func(existing *affinity.Binding) (affinity.Binding, error) {
 		if existing != nil {
 			if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
 				status = http.StatusBadRequest
@@ -138,6 +143,27 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 		return nil, http.StatusServiceUnavailable
 	}
 	return selected, 0
+}
+
+func (r *Router) lockSelection(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if r.mu.TryLock() {
+		return true
+	}
+	retry := time.NewTicker(10 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-retry.C:
+			if r.mu.TryLock() {
+				return true
+			}
+		}
+	}
 }
 
 func (r *Router) pick(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, affinity.Binding, int) {
