@@ -187,6 +187,7 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 			} {
 				req, _ := http.NewRequest("POST", server.URL+tc.path, strings.NewReader(tc.body))
 				req.Header.Set("Thread-Id", "synthetic-direct")
+				req.Header.Set("Authorization", "Bearer "+secret)
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
 					t.Fatal(err)
@@ -242,7 +243,14 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	}
 	received := make(chan groupedObservation, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received <- groupedObservation{r.URL.Path, r.Header.Get("thread-id"), r.Header.Get("session-id")}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected native WebSocket upgrade", http.StatusBadRequest)
+			return
+		}
+		select {
+		case received <- groupedObservation{r.URL.Path, r.Header.Get("thread-id"), r.Header.Get("session-id")}:
+		default:
+		}
 		serveSyntheticWebSocket(t, w, r)
 	}))
 	defer upstream.Close()
