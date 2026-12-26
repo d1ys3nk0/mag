@@ -31,17 +31,22 @@ type Subscription struct {
 	lock     *os.File
 }
 
-// Open uses only the supplied configuration. Legacy profile metadata is ignored.
-func Open() (*Manager, error) {
+// StateRoot resolves the MAG state directory without opening any stores.
+func StateRoot() (string, error) {
 	root := os.Getenv("MAG_HOME")
 	if root == "" {
 		dir, err := os.UserConfigDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		root = filepath.Join(dir, "mag")
 	}
-	root, err := filepath.Abs(root)
+	return filepath.Abs(root)
+}
+
+// Open uses only the supplied configuration. Legacy profile metadata is ignored.
+func Open() (*Manager, error) {
+	root, err := StateRoot()
 	if err != nil {
 		return nil, err
 	}

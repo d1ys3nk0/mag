@@ -10,7 +10,7 @@ import (
 )
 
 func TestAuthorizationReadsPublishedState(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "first", "nested", "state")
 	reader := clientkey.Open(root)
 	writer := clientkey.Open(root)
 	expect := func(registry clientkey.Registry, secret, group, id string, wantErr bool) {

@@ -32,11 +32,11 @@ func keys(configPath string, args []string, out io.Writer) error {
 		return invalid
 	}
 
-	m, err := subscription.Open()
+	root, err := subscription.StateRoot()
 	if err != nil {
 		return err
 	}
-	registry := clientkey.Open(m.Root())
+	registry := clientkey.Open(root)
 	if command == "revoke" {
 		return registry.Revoke(args[0])
 	}
@@ -68,11 +68,11 @@ func createKey(configPath string, args []string, out io.Writer) error {
 			return errors.New("key scope is not a configured group")
 		}
 	}
-	m, err := subscription.Open()
+	root, err := subscription.StateRoot()
 	if err != nil {
 		return err
 	}
-	key, secret, err := clientkey.Open(m.Root()).Create(*name, groups)
+	key, secret, err := clientkey.Open(root).Create(*name, groups)
 	if err != nil {
 		return err
 	}

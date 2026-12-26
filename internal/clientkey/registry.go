@@ -49,7 +49,15 @@ func (r Registry) Create(name string, groups []string) (Key, string, error) {
 	rand.Read(entropy[:])
 	secret := "mag_" + key.ID + "." + hex.EncodeToString(entropy[:])
 	hash := sha256.Sum256([]byte(secret))
+	if err := os.MkdirAll(r.root, 0700); err != nil {
+		return Key{}, "", err
+	}
 	err := r.update(func(records []record) ([]record, error) {
+		if len(records) == 0 {
+			if err := r.syncStatePath(); err != nil {
+				return nil, err
+			}
+		}
 		for _, existing := range records {
 			if existing.ID == key.ID {
 				return nil, errors.New("duplicate key ID; retry creation")
@@ -198,7 +206,32 @@ func (r Registry) update(change func([]record) ([]record, error)) error {
 	if err := os.Rename(f.Name(), filepath.Join(r.root, registryFile)); err != nil {
 		return err
 	}
-	dir, err := os.Open(r.root)
+	return syncDir(r.root)
+}
+
+// Creation may race another process creating the same hierarchy. Also sync
+// directories that already exist because the other process may not have
+// synced their parent entries.
+func (r Registry) syncStatePath() error {
+	path, err := filepath.EvalSymlinks(r.root)
+	if err != nil {
+		return err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	for parent := filepath.Dir(path); parent != path; parent = filepath.Dir(path) {
+		if err := syncDir(parent); err != nil {
+			return err
+		}
+		path = parent
+	}
+	return nil
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
