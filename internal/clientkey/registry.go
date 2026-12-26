@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+
+	"golang.org/x/sys/unix"
 )
 
 const registryFile = "client-keys.json"
@@ -222,7 +224,13 @@ func (r Registry) syncStatePath() error {
 		return err
 	}
 	for parent := filepath.Dir(path); parent != path; parent = filepath.Dir(path) {
-		if err := syncDir(parent); err != nil {
+		err := syncDir(parent)
+		if errors.Is(err, os.ErrPermission) && errors.Is(unix.Faccessat(unix.AT_FDCWD, parent, unix.W_OK, unix.AT_EACCESS), unix.EACCES) {
+			// A traversal-only ancestor without effective write access is an
+			// existing boundary. This operator cannot have added its child.
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		path = parent

@@ -65,3 +65,32 @@ func TestAuthorizationReadsPublishedState(t *testing.T) {
 	}
 	expect(reader, personalSecret, "personal", "", false)
 }
+
+func TestBootstrapUnderTraversalOnlyAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory read permissions")
+	}
+	parent := t.TempDir()
+	root := filepath.Join(parent, "state")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
+	registry := clientkey.Open(root)
+	if err := os.Chmod(parent, 0300); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := registry.Create("Service", []string{"employees"}); err == nil {
+		t.Fatal("creation acknowledged a writable directory edge that could not be synced")
+	}
+	if err := os.Chmod(parent, 0100); err != nil {
+		t.Fatal(err)
+	}
+	key, secret, err := registry.Create("Service", []string{"employees"})
+	if err != nil {
+		t.Fatalf("bootstrap in established state below a non-writable ancestor: %v", err)
+	}
+	if id, err := registry.Authorize(secret, "employees"); id != key.ID || err != nil {
+		t.Fatal("issued key was not persisted")
+	}
+}
