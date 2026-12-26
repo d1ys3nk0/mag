@@ -478,3 +478,45 @@ func TestDeferredWebSocketClosesWhileSelectorFinishes(t *testing.T) {
 	default:
 	}
 }
+
+func TestDeferredWebSocketPreservesUpstreamClose(t *testing.T) {
+	const reason = "synthetic provider overload"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, reason), time.Now().Add(time.Second))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL + "/responses")
+	server := httptest.NewServer(proxy.NewRouter(func(method, path string) (proxy.Route, int) {
+		return proxy.Route{
+			Path: "/v1/responses", Target: target, DeferredWebSocket: true,
+			Select: func(ctx context.Context, headers http.Header) (proxy.Source, int) {
+				return source{target}, 0
+			},
+		}, 0
+	}, ""))
+	defer server.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/pool/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if err := client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","client_metadata":{"thread_id":"thread"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.ReadMessage()
+	closeErr, ok := err.(*websocket.CloseError)
+	if !ok || closeErr.Code != websocket.CloseTryAgainLater || closeErr.Text != reason {
+		t.Fatalf("unexpected downstream close: %v", err)
+	}
+}

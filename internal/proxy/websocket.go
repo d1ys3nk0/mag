@@ -216,6 +216,14 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	if deferred == nil {
 		relayControls(client, upstream)
 		relayControls(upstream, client)
+	} else {
+		// Deferred connections handle heartbeat traffic on each leg. Preserve the
+		// provider's close status without modifying the active downstream reader.
+		acknowledge := upstream.CloseHandler()
+		upstream.SetCloseHandler(func(code int, text string) error {
+			defer acknowledge(code, text)
+			return client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
+		})
 	}
 	done := make(chan struct{})
 	go func() {
