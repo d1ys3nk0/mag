@@ -227,7 +227,7 @@ req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gp
 with urllib.request.urlopen(req) as response:
     assert json.load(response)["account"] == open("/tmp/mag-binding", encoding="utf-8").read()
 PY
-compose exec -T mag keys create --name Fresh --group default > "$tmp/fresh-key"
+compose exec -T mag /mag keys create --name Fresh --group default > "$tmp/fresh-key"
 compose exec -T upstream python -c "import sys; open('/tmp/mag-fresh-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/fresh-key"
 compose exec -T upstream python - <<'PY'
 import json, urllib.request
@@ -237,7 +237,7 @@ assert urllib.request.urlopen(req, timeout=3).status == 200
 PY
 for name in service personal fresh; do
     id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/$name-key")
-    compose exec -T mag keys revoke "$id"
+    compose exec -T mag /mag keys revoke "$id"
 done
 compose exec -T upstream python - <<'PY'
 import json, urllib.error, urllib.request

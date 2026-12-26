@@ -11,9 +11,12 @@ go install ./cmd/mag
 cp config.example.yaml config.yaml
 mag validate
 mag auth main --device
+mag keys create --name "Codex" --group default
 mag status
 mag run
 ```
+
+Store the generated key secret for the Codex provider and use the explicit `/default/v1` URL shown in [Connect Codex](#connect-codex).
 
 The example listens on `0.0.0.0` for container use. Change `server.host` to `127.0.0.1` for a native installation unless network access is intended. MAG selects the configuration from `--config PATH`, then `MAG_CONFIG`, then `./config.yaml`. `validate` checks the file offline without opening the credential store.
 
@@ -25,9 +28,6 @@ The configuration declares subscriptions and groups. Subscription names can cont
 server:
   host: 127.0.0.1
   port: 8080
-  auth:
-    enabled: true
-    api_key_env: MAG_API_KEY
 subscriptions:
   main: {provider: chatgpt}
   work: {provider: chatgpt}
@@ -101,7 +101,7 @@ The registry stores hashes in an owner-only file in the state directory. Use a p
    mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag
    ```
 
-4. Keep subscription and group names in the MAG configuration so existing bindings still resolve. Update any `STP_*` environment settings to their `MAG_*` equivalents. Point `MAG_HOME` at the destination and run `mag status` with that configuration before starting `mag run`. Confirm that all expected subscriptions are ready and an existing conversation continues with its bound account.
+4. Keep subscription and group names in the MAG configuration so existing bindings still resolve. Update any `STP_*` environment settings to their `MAG_*` equivalents. Point `MAG_HOME` at the destination. Remove the old listener token configuration and issue a new key for the existing group using `mag keys create --name "Codex" --group GROUP`. Set the client key and URL to `/<group>/v1` as shown in [Connect Codex](#connect-codex). Run `mag status` to confirm that the migrated subscriptions are ready, then start `mag run` and resume an existing conversation to check its account binding.
 
 The command transfers named credentials and persistent bindings offline. It preserves existing file or keyring storage per subscription and verifies staged credentials before publishing them and retiring old entries. It refuses live account locks and conflicting destination state. The retired root keeps its lock directory and a small file at `credentials` that prevents the old service from opening the store. Keep both roots and their `.mag-transfer.*` files for restart recovery and rollback.
 

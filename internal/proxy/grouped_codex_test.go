@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/policy"
 	"github.com/d1ys3nk0/mag/internal/provider"
@@ -143,14 +144,14 @@ func TestCodexGroupedRouterResume(t *testing.T) {
 			}
 			cfg := &config.Config{Groups: map[string]config.Group{"team": {Subscriptions: []string{"a", "b"}, Models: &models}}}
 			reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &syntheticClient{u}}, "b": {Client: &syntheticClient{u}}}}
-			server := httptest.NewServer(proxy.NewRouter(router.New(cfg, reg).Resolve, ""))
+			server, secret := newScopedCodexServer(t, cfg, reg)
 			defer server.Close()
 			home := t.TempDir()
-			conf := fmt.Sprintf("model_auto_compact_token_limit = 100\nmodel_context_window = 10000\nmodel_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n", server.URL+"/team/v1")
+			conf := fmt.Sprintf("model_auto_compact_token_limit = 100\nmodel_context_window = 10000\nmodel_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nenv_key = \"MAG_CLIENT_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n", server.URL+"/team/v1")
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(conf), 0600); err != nil {
 				t.Fatal(err)
 			}
-			env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
+			env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "MAG_CLIENT_KEY=" + secret, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
 			run := func(args ...string) {
 				t.Helper()
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -252,10 +253,10 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	}
 	cfg := &config.Config{Groups: map[string]config.Group{"team": {Subscriptions: []string{"a", "b"}, Models: &models}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &syntheticClient{u}}, "b": {Client: &syntheticClient{u}}}}
-	server := httptest.NewServer(proxy.NewRouter(router.New(cfg, reg).Resolve, ""))
+	server, secret := newScopedCodexServer(t, cfg, reg)
 	defer server.Close()
 	home := t.TempDir()
-	conf := fmt.Sprintf("model_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/team/v1")
+	conf := fmt.Sprintf("model_provider = \"mag\"\nmodel = \"gpt-5.3-codex\"\n[model_providers.mag]\nname = \"MAG\"\nbase_url = %q\nenv_key = \"MAG_CLIENT_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = true\n", server.URL+"/team/v1")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(conf), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,7 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, codex, "exec", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "synthetic turn")
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "MAG_CLIENT_KEY=" + secret, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "all_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1,localhost"}
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "MAG_SMOKE_OK") {
 		t.Fatalf("codex: %v\n%s", err, out)
@@ -276,4 +277,15 @@ func TestCodexGroupedWebSocket(t *testing.T) {
 	default:
 		t.Fatal("no upstream WebSocket request")
 	}
+}
+
+func newScopedCodexServer(t *testing.T, cfg *config.Config, reg *subscription.Registry) (*httptest.Server, string) {
+	t.Helper()
+	keys := clientkey.Open(reg.Root)
+	_, secret, err := keys.Create("Isolated Codex", []string{"team"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := router.New(cfg, reg)
+	return httptest.NewServer(routes.RequireKey(keys, proxy.NewRouter(routes.Resolve, ""))), secret
 }
