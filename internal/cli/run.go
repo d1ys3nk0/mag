@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
@@ -39,6 +40,12 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return err
 	}
 	defer listener.Close()
+	control, err := clientkey.Open(m.Root()).StartControl()
+	if err != nil {
+		fmt.Fprintln(diagnostics, "WARNING: local key control unavailable; mag keys list will read the registry directly.")
+	} else {
+		defer control.Close()
+	}
 	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() && key == "" {
 		fmt.Fprintln(diagnostics, "WARNING: anyone who can reach this listener can use your subscriptions. Enable server authentication to restrict access.")
 	}

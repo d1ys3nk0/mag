@@ -40,7 +40,10 @@ func keys(configPath string, args []string, out io.Writer) error {
 	if command == "revoke" {
 		return registry.Revoke(args[0])
 	}
-	keys, err := registry.List()
+	keys, handled, err := registry.ListLive()
+	if !handled {
+		keys, err = registry.List()
+	}
 	if err != nil {
 		return err
 	}
