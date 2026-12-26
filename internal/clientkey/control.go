@@ -1,6 +1,7 @@
 package clientkey
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,6 +20,7 @@ import (
 const (
 	listRequest = "list\n"
 	controlWait = time.Second
+	revokeWait  = 10 * time.Second
 	maxListSize = 8 << 20
 )
 
@@ -30,9 +33,10 @@ type ControlServer struct {
 	err      error
 }
 
-type listReply struct {
-	Keys   []Key `json:"keys,omitempty"`
-	Failed bool  `json:"failed,omitempty"`
+type controlReply struct {
+	Keys    []Key `json:"keys,omitempty"`
+	Failed  bool  `json:"failed,omitempty"`
+	Revoked bool  `json:"revoked,omitempty"`
 }
 
 // controlPath uses the canonical home for symlink aliases. A hashed socket
@@ -70,7 +74,7 @@ func checkControlDir(dir string) error {
 
 // StartControl starts the local metadata endpoint. Holding the stable lock
 // allows only one server to remove a stale socket or publish a listener.
-func (r Registry) StartControl() (*ControlServer, error) {
+func (r Registry) StartControl(revoke func(string) error) (*ControlServer, error) {
 	dir, path, err := r.controlPath()
 	if err != nil {
 		return nil, err
@@ -81,32 +85,45 @@ func (r Registry) StartControl() (*ControlServer, error) {
 	if err := checkControlDir(dir); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(r.root, "client-keys.control.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	lock, err := r.acquireControlLock()
 	if err != nil {
 		return nil, err
 	}
-	listener, err := listenControl(path, lock)
+	listener, err := listenControl(path)
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
 	server := &ControlServer{listener: listener, lock: lock, done: make(chan struct{})}
-	go server.serve(r)
+	go server.serve(r, revoke)
 	return server, nil
 }
 
-func listenControl(path string, lock *os.File) (*net.UnixListener, error) {
-	info, err := lock.Stat()
+func (r Registry) acquireControlLock() (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(r.root, "client-keys.control.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-		return nil, errors.New("MAG control lock must be private and owned by the current user")
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockControl(lock); err != nil {
+		lock.Close()
 		return nil, err
 	}
-	info, err = os.Lstat(path)
+	return lock, nil
+}
+
+func lockControl(lock *os.File) error {
+	info, err := lock.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("MAG control lock must be private and owned by the current user")
+	}
+	return syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+func listenControl(path string) (*net.UnixListener, error) {
+	info, err := os.Lstat(path)
 	switch {
 	case err == nil:
 		if info.Mode()&os.ModeSocket == 0 {
@@ -138,26 +155,79 @@ func (s *ControlServer) Close() error {
 	return s.err
 }
 
-func (s *ControlServer) serve(r Registry) {
+func (s *ControlServer) serve(r Registry, revoke func(string) error) {
 	defer close(s.done)
 	for {
 		conn, err := s.listener.AcceptUnix()
 		if err != nil {
 			return
 		}
-		serveList(conn, r)
+		serveControl(conn, r, revoke)
 	}
 }
 
-func serveList(conn *net.UnixConn, r Registry) {
+func serveControl(conn *net.UnixConn, r Registry, revoke func(string) error) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(controlWait))
-	var request [len(listRequest)]byte
-	if _, err := io.ReadFull(conn, request[:]); err != nil || string(request[:]) != listRequest {
+	line, err := bufio.NewReaderSize(conn, 256).ReadSlice('\n')
+	if err != nil {
 		return
 	}
-	keys, err := r.List()
-	_ = json.NewEncoder(conn).Encode(listReply{Keys: keys, Failed: err != nil})
+	encoder := json.NewEncoder(conn)
+	if string(line) == listRequest {
+		keys, err := r.List()
+		_ = encoder.Encode(controlReply{Keys: keys, Failed: err != nil})
+		return
+	}
+	id, ok := strings.CutPrefix(strings.TrimSuffix(string(line), "\n"), "revoke ")
+	if !ok || !validControlID(id) {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(revokeWait))
+	err = revoke(id)
+	_ = encoder.Encode(controlReply{Revoked: err == nil, Failed: err != nil})
+}
+
+func validControlID(id string) bool {
+	return len(id) > 0 && len(id) <= 128 && !strings.ContainsAny(id, " \t\r\n")
+}
+
+// RevokeManaged takes the offline ownership lock or requires a positive ACK
+// from the running owner. A missing ACK never permits a direct disk update.
+func (r Registry) RevokeManaged(id string) error {
+	if !validControlID(id) {
+		return errors.New("invalid key ID")
+	}
+	if err := os.MkdirAll(r.root, 0700); err != nil {
+		return err
+	}
+	lock, err := r.acquireControlLock()
+	if err == nil {
+		defer lock.Close()
+		return r.Revoke(id)
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		return err
+	}
+	notConfirmed := errors.New("running MAG did not confirm revocation; retry or stop MAG before retrying")
+	dir, path, err := r.controlPath()
+	if err != nil || checkControlDir(dir) != nil {
+		return notConfirmed
+	}
+	conn, err := net.DialTimeout("unix", path, controlWait)
+	if err != nil {
+		return notConfirmed
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(revokeWait))
+	if _, err := io.WriteString(conn, "revoke "+id+"\n"); err != nil {
+		return notConfirmed
+	}
+	var reply controlReply
+	if err := json.NewDecoder(io.LimitReader(conn, 256)).Decode(&reply); err != nil || reply.Failed || !reply.Revoked {
+		return notConfirmed
+	}
+	return nil
 }
 
 // ListLive reports handled only when the running service returned a valid
@@ -176,7 +246,7 @@ func (r Registry) ListLive() (keys []Key, handled bool, err error) {
 	if _, err := io.WriteString(conn, listRequest); err != nil {
 		return nil, false, nil
 	}
-	var reply listReply
+	var reply controlReply
 	if err := json.NewDecoder(io.LimitReader(conn, maxListSize)).Decode(&reply); err != nil {
 		return nil, false, nil
 	}

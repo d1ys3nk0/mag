@@ -92,7 +92,7 @@ func (r Registry) Revoke(id string) error {
 				return slices.Delete(records, i, i+1), nil
 			}
 		}
-		return nil, errors.New("key ID not found")
+		return records, nil
 	})
 }
 

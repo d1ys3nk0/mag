@@ -32,21 +32,23 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	}
 	defer listener.Close()
 	keys := clientkey.Open(m.Root())
-	control, err := keys.StartControl()
-	if err != nil {
-		fmt.Fprintln(diagnostics, "WARNING: local key control unavailable; mag keys list will read the registry directly.")
-	} else {
-		defer control.Close()
-	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
-	gate := &requestGate{handler: routes.RequireKey(keys, proxy.NewRouter(routes.Resolve, ""))}
-	server := &http.Server{Handler: gate, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
+		return routes.AdmitKey(keys, w, req)
+	}, proxy.NewRouter(routes.Resolve, ""))
+	control, err := keys.StartControl(admission.revoke)
+	if err != nil {
+		return fmt.Errorf("start mandatory local key control: %w", err)
+	}
+	defer control.Close()
+	gate := &requestGate{handler: admission}
+	server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
-	return serveUntilStopped(ctx, server, listener, gate, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
+	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }
 
 func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, stop func(), stopCredentials func()) error {

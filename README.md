@@ -89,6 +89,10 @@ mag keys revoke ID
 
 Creation prints JSON with the key ID, name, groups and secret. Capture the secret directly into protected storage. Listing returns JSON with only IDs, names and groups. It normally reads through the running service over a private Unix socket for the state directory. If the service or socket is unavailable, it reads the registry file directly. Replace a lost key by creating a new one and revoking the old ID. For routine rotation, install the replacement in the client before revoking the previous ID. If the command reports an error after saving, inspect the list before retrying.
 
+When MAG is running, revocation succeeds only after the server saves the denial and closes active requests and WebSockets for that key. This includes WebSockets waiting for another turn. If the CLI cannot confirm completion, retry with the same ID. If the service remains unavailable, stop MAG completely and retry offline before restarting it. Keys created while MAG is running work immediately, including after revoking the last key.
+
+Revoking a MAG service key disconnects all traffic using that key. Revoke an individual employee's LiteLLM Virtual Key in LiteLLM.
+
 The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials.
 
 ## Migrate from STP

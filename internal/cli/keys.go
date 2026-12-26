@@ -38,7 +38,7 @@ func keys(configPath string, args []string, out io.Writer) error {
 	}
 	registry := clientkey.Open(root)
 	if command == "revoke" {
-		return registry.Revoke(args[0])
+		return registry.RevokeManaged(args[0])
 	}
 	keys, handled, err := registry.ListLive()
 	if !handled {
