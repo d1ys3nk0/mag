@@ -26,9 +26,6 @@ cat > "$tmp/config.yaml" <<'YAML'
 server:
   host: 0.0.0.0
   port: 8080
-  auth:
-    enabled: false
-    api_key_env: MAG_API_KEY
 subscriptions:
   main: {provider: chatgpt}
   second: {provider: chatgpt}
@@ -52,7 +49,6 @@ services:
     ports: !reset []
     environment:
       SSL_CERT_FILE: /cert.pem
-      MAG_API_KEY: synthetic-client-key
     volumes:
       - ./cert.pem:/cert.pem:ro
   upstream:
@@ -113,13 +109,20 @@ for name in main second; do
     compose run --rm -T -v "$tmp/$name.json:/auth.json:ro" mag auth "$name" --file /auth.json
 done
 
+compose run --rm -T mag keys create --name Service --group default --group pool > "$tmp/service-key"
+compose run --rm -T mag keys create --name Personal --group shared > "$tmp/personal-key"
+for name in service personal; do
+    compose exec -T upstream python -c "import sys; open('/tmp/mag-$name-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/$name-key"
+done
+
 start() {
     compose up -d --force-recreate mag
     compose exec -T upstream python - <<'PY'
-import time, urllib.request
+import json, time, urllib.request
+key = json.load(open("/tmp/mag-service-key"))["secret"]
 for _ in range(40):
     try:
-        urllib.request.urlopen("http://mag:8080/v1/models", timeout=2).close()
+        urllib.request.urlopen(urllib.request.Request("http://mag:8080/default/v1/models", headers={"Authorization": "Bearer " + key}), timeout=2).close()
         break
     except OSError:
         time.sleep(0.25)
@@ -178,7 +181,10 @@ grep -q 'in use' "$tmp/error"
 compose exec -T upstream python - <<'PY'
 import json, urllib.error, urllib.request
 
-def request(path, session=None, model="gpt-5", key=None):
+service = json.load(open("/tmp/mag-service-key"))["secret"]
+personal = json.load(open("/tmp/mag-personal-key"))["secret"]
+
+def request(path, session=None, model="gpt-5", key=service):
     headers = {"Content-Type": "application/json"}
     if session:
         headers["session-id"] = session
@@ -191,14 +197,18 @@ def request(path, session=None, model="gpt-5", key=None):
     except urllib.error.HTTPError as error:
         return error.code, None
 
-assert request("/v1/responses")[0] == 200
+assert request("/v1/responses")[0] == 404
+assert request("/default/v1/responses", key=None)[0] == 401
+assert request("/default/v1/responses", key="retired-listener-token")[0] == 401
+assert request("/default/v1/responses", key=personal)[0] == 401
+assert request("/default/v1/responses")[0] == 200
 first = request("/pool/v1/responses", "conversation-one")[1]["account"]
 second = request("/pool/v1/responses", "conversation-two")[1]["account"]
 assert {first, second} == {"main", "second"}
 assert request("/pool/v1/responses", "conversation-one")[1]["account"] == first
 assert request("/pool/v1/responses", "conversation-three", "other")[0] == 403
 assert request("/pool/v1/responses")[0] == 400
-assert request("/shared/v1/responses", "shared-one")[0] == 200
+assert request("/shared/v1/responses", "shared-one", key=personal)[0] == 200
 open("/tmp/mag-binding", "w", encoding="utf-8").write(first)
 PY
 compose logs mag > "$tmp/logs"
@@ -212,27 +222,32 @@ PY
 start
 compose exec -T upstream python - <<'PY'
 import json, urllib.request
-req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "session-id":"conversation-one"})
+key = json.load(open("/tmp/mag-service-key"))["secret"]
+req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "session-id":"conversation-one", "Authorization": "Bearer " + key})
 with urllib.request.urlopen(req) as response:
     assert json.load(response)["account"] == open("/tmp/mag-binding", encoding="utf-8").read()
 PY
-compose stop mag
-sed 's/enabled: false/enabled: true/' "$tmp/config.yaml" > "$tmp/config.new"
-mv "$tmp/config.new" "$tmp/config.yaml"
-compose up -d --force-recreate mag
+compose exec -T mag keys create --name Fresh --group default > "$tmp/fresh-key"
+compose exec -T upstream python -c "import sys; open('/tmp/mag-fresh-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/fresh-key"
 compose exec -T upstream python - <<'PY'
-import time, urllib.error, urllib.request
-for _ in range(40):
-    try:
-        urllib.request.urlopen("http://mag:8080/v1/models", timeout=2)
-    except urllib.error.HTTPError as err:
-        if err.code == 401:
-            break
-    except OSError:
-        time.sleep(0.25)
+import json, urllib.request
+key = json.load(open("/tmp/mag-fresh-key"))["secret"]
+req = urllib.request.Request("http://mag:8080/default/v1/models", headers={"Authorization": "Bearer " + key})
+assert urllib.request.urlopen(req, timeout=3).status == 200
+PY
+for name in service personal fresh; do
+    id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/$name-key")
+    compose exec -T mag keys revoke "$id"
+done
+compose exec -T upstream python - <<'PY'
+import json, urllib.error, urllib.request
+key = json.load(open("/tmp/mag-fresh-key"))["secret"]
+req = urllib.request.Request("http://mag:8080/default/v1/models", headers={"Authorization": "Bearer " + key})
+try:
+    urllib.request.urlopen(req, timeout=3)
+except urllib.error.HTTPError as error:
+    assert error.code == 401
 else:
-    raise SystemExit("authentication did not reject request")
-req = urllib.request.Request("http://mag:8080/v1/models", headers={"Authorization":"Bearer synthetic-client-key"})
-assert urllib.request.urlopen(req).status == 200
+    raise SystemExit("revoked key accepted")
 PY
 echo 'MAG image passed synthetic startup, routing, policy, authentication, refresh, locking and restart checks'

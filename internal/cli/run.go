@@ -8,9 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -23,13 +21,6 @@ import (
 )
 
 func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config, diagnostics io.Writer) error {
-	key := ""
-	if cfg.Server.Auth.Enabled {
-		key = os.Getenv(cfg.Server.Auth.APIKeyEnv)
-		if key == "" || strings.ContainsAny(key, " \t\r\n") {
-			return fmt.Errorf("set %s to a nonempty bearer token without whitespace", cfg.Server.Auth.APIKeyEnv)
-		}
-	}
 	reg, err := m.Start(ctx, cfg)
 	if err != nil {
 		return err
@@ -40,22 +31,20 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return err
 	}
 	defer listener.Close()
-	control, err := clientkey.Open(m.Root()).StartControl()
+	keys := clientkey.Open(m.Root())
+	control, err := keys.StartControl()
 	if err != nil {
 		fmt.Fprintln(diagnostics, "WARNING: local key control unavailable; mag keys list will read the registry directly.")
 	} else {
 		defer control.Close()
 	}
-	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() && key == "" {
-		fmt.Fprintln(diagnostics, "WARNING: anyone who can reach this listener can use your subscriptions. Enable server authentication to restrict access.")
-	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
-	gate := &requestGate{handler: proxy.NewRouter(routes.Resolve, key)}
+	gate := &requestGate{handler: routes.RequireKey(keys, proxy.NewRouter(routes.Resolve, ""))}
 	server := &http.Server{Handler: gate, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
-	fmt.Fprintf(diagnostics, "Listening at http://%s/v1\n", listener.Addr())
+	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
 	return serveUntilStopped(ctx, server, listener, gate, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }

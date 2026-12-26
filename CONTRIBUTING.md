@@ -29,7 +29,7 @@ Before claiming live compatibility, use a dedicated authorized test profile and 
 
 Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Subscriptions coordinate ownership across processes. The credential package persists opaque session data. A provider owns sign-in, authorization, refresh, status and fixed upstream routing. Register new implementations at the subscription boundary and test their supported routes and identity rules.
 
-Keep inference bodies out of the provider interface. The proxy handles transport and optional client authentication. Cover any new header exception with a focused test and explain why it is necessary. Use synthetic data and exercise observable behavior at the smallest useful public boundary.
+Keep inference bodies out of the provider interface. The router checks the client key and URL group before the proxy handles transport. Cover any new header exception with a focused test and explain why it is necessary. Use synthetic data and exercise observable behavior at the smallest useful public boundary.
 
 ## Container checks and releases
 

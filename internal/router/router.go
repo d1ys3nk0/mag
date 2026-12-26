@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -62,18 +61,9 @@ func (r *Router) status(ctx context.Context, c provider.Client) (provider.Status
 	return c.Status(ctx)
 }
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
-	group := "default"
-	normalized := path
-	if strings.HasPrefix(path, "/v1/v1/") || !strings.HasPrefix(path, "/v1/") {
-		parts := strings.SplitN(strings.TrimPrefix(path, "/"), "/", 2)
-		if len(parts) != 2 {
-			return proxy.Route{}, http.StatusNotFound
-		}
-		group = parts[0]
-		normalized = "/" + parts[1]
-	}
+	group, normalized, explicit := groupPath(path)
 	g, ok := r.cfg.Groups[group]
-	if !ok || len(g.Subscriptions) == 0 {
+	if !explicit || !ok || len(g.Subscriptions) == 0 {
 		return proxy.Route{}, http.StatusNotFound
 	}
 	first := r.reg.Subscriptions[g.Subscriptions[0]]

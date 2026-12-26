@@ -89,7 +89,7 @@ mag keys revoke ID
 
 Creation prints JSON with the key ID, name, groups and secret. Capture the secret directly into protected storage. Listing returns JSON with only IDs, names and groups. It normally reads through the running service over a private Unix socket for the state directory. If the service or socket is unavailable, it reads the registry file directly. Replace a lost key by creating a new one and revoking the old ID. For routine rotation, install the replacement in the client before revoking the previous ID. If the command reports an error after saving, inspect the list before retrying.
 
-The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials. On this version of MAG, listener authentication still uses the configuration described under [Client authentication and storage](#client-authentication-and-storage).
+The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials.
 
 ## Migrate from STP
 
@@ -126,13 +126,14 @@ model_provider = "mag"
 
 [model_providers.mag]
 name = "MAG"
-base_url = "http://127.0.0.1:8080/v1"
+base_url = "http://127.0.0.1:8080/default/v1"
+env_key = "MAG_CLIENT_KEY"
 wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = true
 ```
 
-For the `pool` group in the example, use `base_url = "http://127.0.0.1:8080/pool/v1"`. Other group names use the same `/<group>/v1` form. Start MAG before Codex.
+For the `pool` group in the example, use `base_url = "http://127.0.0.1:8080/pool/v1"`. Other group names use the same `/<group>/v1` form. Supply the scoped key secret through `MAG_CLIENT_KEY` in the Codex environment. Start MAG before Codex.
 
 Multi-subscription groups require a `thread-id` or `session-id` header for inference requests. MAG assigns new conversations round-robin among available subscriptions and persists their bindings by group. When a request pairs a new identifier with an existing thread or standalone session binding, the new identifier can inherit that binding. Distinct threads sharing a session remain independently bound. A session-only request associated with multiple threads returns HTTP 409 because its binding is ambiguous. Pairing independently bound identifiers that disagree also returns 409.
 
@@ -150,6 +151,7 @@ sudo install -m 0600 -o 65532 -g 65532 /path/to/auth.json ./import-auth.json
 docker compose run --rm -v "$PWD/import-auth.json:/auth.json:ro" mag auth main --file /auth.json
 sudo rm ./import-auth.json
 docker compose run --rm mag validate
+docker compose run --rm -T mag keys create --name "Codex" --group default
 docker compose up -d
 docker compose logs -f
 ```
@@ -160,13 +162,15 @@ For backup, stop MAG, save the whole data directory in encrypted storage with ow
 
 ## Client authentication and storage
 
-Client authentication is disabled by default. Any process that can reach the listener can consume configured subscriptions. Enable `server.auth.enabled` and provide the nonempty token in the environment variable named by `api_key_env`. Supply the same token to Codex through its secret manager and add `env_key = "MAG_API_KEY"` under the provider. The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
+Every client request requires a scoped MAG key for its URL group. To upgrade an existing MAG configuration, remove the `server.auth` block and the old shared token from the service environment. Keep the existing state directory, subscription definitions and group names. Issue a new key with `mag keys create`, configure the client to use that key and change bare `/v1` URLs to `/default/v1`. Existing ChatGPT sign-ins continue to work. A separate LiteLLM service key should be scoped to its own configured group.
+
+The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
 
 `MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, macOS Keychain or Linux Secret Service stores an encryption key per subscription. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
 
 ## Forwarding
 
-MAG forwards POST `/v1/responses`, GET `/v1/responses` WebSocket upgrades, POST `/v1/responses/compact` and GET `/v1/models` to the corresponding fixed ChatGPT Codex backend routes. Prefix the path with a group name when selecting a non-default group. It supplies subscription authorization and removes local credentials and proxy metadata. Generation requests are not replayed after an upstream failure. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
+MAG forwards POST `/<group>/v1/responses`, GET `/<group>/v1/responses` WebSocket upgrades, POST `/<group>/v1/responses/compact` and GET `/<group>/v1/models` to the corresponding fixed ChatGPT Codex backend routes. It supplies subscription authorization and removes local credentials and proxy metadata. Generation requests are not replayed after an upstream failure. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
 
 ## License
 

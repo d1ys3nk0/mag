@@ -20,11 +20,6 @@ type Config struct {
 type Server struct {
 	Host string `yaml:"host" json:"host"`
 	Port int    `yaml:"port" json:"port"`
-	Auth Auth   `yaml:"auth" json:"auth"`
-}
-type Auth struct {
-	Enabled   bool   `yaml:"enabled" json:"enabled"`
-	APIKeyEnv string `yaml:"api_key_env" json:"api_key_env"`
 }
 type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
@@ -44,7 +39,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, Auth: Auth{APIKeyEnv: "MAG_API_KEY"}}}
+	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080}}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -53,6 +48,14 @@ func Load(path string) (*Config, error) {
 		top := root.Content[0]
 		if top.Kind == yaml.MappingNode {
 			for i := 0; i+1 < len(top.Content); i += 2 {
+				if top.Content[i].Value == "server" && top.Content[i+1].Kind == yaml.MappingNode {
+					server := top.Content[i+1]
+					for j := 0; j+1 < len(server.Content); j += 2 {
+						if server.Content[j].Value == "auth" {
+							return nil, fmt.Errorf("server.auth was removed; remove it from the configuration and issue scoped keys with mag keys create")
+						}
+					}
+				}
 				if top.Content[i].Value != "groups" {
 					continue
 				}
@@ -94,9 +97,6 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
 		return nil, fmt.Errorf("server requires a host and valid port")
-	}
-	if c.Server.Auth.APIKeyEnv == "" {
-		return nil, fmt.Errorf("server.auth.api_key_env must not be empty")
 	}
 	if len(c.Subscriptions) == 0 || len(c.Groups) == 0 {
 		return nil, fmt.Errorf("subscriptions and groups must not be empty")

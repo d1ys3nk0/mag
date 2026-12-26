@@ -20,7 +20,7 @@ func TestLoadDefaultsAndModelPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 || c.Server.Auth.APIKeyEnv != "MAG_API_KEY" {
+	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 {
 		t.Fatalf("unexpected defaults: %+v", c.Server)
 	}
 	p := c.Groups["default"].Models
@@ -90,5 +90,16 @@ func TestDenyModelsAndJSON(t *testing.T) {
 	}
 	if string(encoded) != `{"deny":["blocked",{"regex":"o[0-9]+"}]}` {
 		t.Fatalf("unexpected model JSON %s", encoded)
+	}
+}
+
+func TestRetiredAuthConfigurationHasMigrationGuidance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  auth: {enabled: true, api_key_env: OLD}\nsubscriptions:\n  main: {provider: chatgpt}\ngroups:\n  default: {subscriptions: [main], strategy: round-robin}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "mag keys create") {
+		t.Fatalf("expected migration guidance, got %v", err)
 	}
 }

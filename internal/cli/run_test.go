@@ -5,25 +5,13 @@ import (
 	"context"
 	"errors"
 	"github.com/d1ys3nk0/mag/internal/provider"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/d1ys3nk0/mag/internal/config"
 )
-
-func TestRunRequiresConfiguredAPIKey(t *testing.T) {
-	t.Setenv("SYNTHETIC_MAG_TEST_KEY", "")
-	cfg := &config.Config{Server: config.Server{Auth: config.Auth{Enabled: true, APIKeyEnv: "SYNTHETIC_MAG_TEST_KEY"}}}
-	err := runServer(t.Context(), nil, cfg, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "SYNTHETIC_MAG_TEST_KEY") {
-		t.Fatalf("missing API key accepted: %v", err)
-	}
-}
 
 func TestCredentialEventsAreSanitizedAndRetriesRateLimited(t *testing.T) {
 	var out bytes.Buffer

@@ -33,7 +33,7 @@ func TestConversationBindingSurvivesRestart(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}, Strategy: "round-robin"}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	resolve := func(r *router.Router, id string) string {
-		route, code := r.Resolve("POST", "/v1/responses")
+		route, code := r.Resolve("POST", "/default/v1/responses")
 		if code != 0 {
 			t.Fatal(code)
 		}
@@ -64,7 +64,7 @@ func TestRemovedMemberAndMissingIdentity(t *testing.T) {
 	root := t.TempDir()
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{}); code != http.StatusBadRequest {
 		t.Fatal(code)
 	}
@@ -72,7 +72,7 @@ func TestRemovedMemberAndMissingIdentity(t *testing.T) {
 		t.Fatal(code)
 	}
 	cfg.Groups["default"] = config.Group{Subscriptions: []string{"b"}}
-	route, _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"x"}}); code != http.StatusConflict {
 		t.Fatal(code)
 	}
@@ -91,7 +91,7 @@ func TestRevokedMemberIsNotRevalidated(t *testing.T) {
 	bad := &revoked{fake: fake{"a"}}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: bad}, "b": {Client: &fake{"b"}}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	for _, id := range []string{"x", "y", "z"} {
 		if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{id}}); code != 0 {
 			t.Fatal(code)
@@ -106,7 +106,7 @@ func TestChangedAccountConflictsAndConcurrentRequestsStayPinned(t *testing.T) {
 	root := t.TempDir()
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	results := make(chan string, 20)
 	for i := 0; i < 20; i++ {
 		go func() {
@@ -126,7 +126,7 @@ func TestChangedAccountConflictsAndConcurrentRequestsStayPinned(t *testing.T) {
 		}
 	}
 	reg.Subscriptions[first].Client = &fake{"changed"}
-	route, _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"same"}}); code != http.StatusConflict {
 		t.Fatal(code)
 	}
@@ -152,7 +152,7 @@ func TestCanceledSelectionDoesNotDisableSubscription(t *testing.T) {
 	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	go func() { _, code := route.Select(ctx, http.Header{"Thread-Id": []string{"canceled"}}); done <- code }()
@@ -179,7 +179,7 @@ func TestUnavailableMemberRecoversWithoutSwitchingPinnedConversation(t *testing.
 	a := &checkedClient{fake: fake{"a"}}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: a}, "b": {Client: &fake{"b"}}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	selectID := func(id string) (proxy.Source, int) {
 		return route.Select(context.Background(), http.Header{"Thread-Id": []string{id}})
 	}
@@ -225,7 +225,7 @@ func TestCanceledSourceAuthorizationDoesNotAffectConcurrentRequests(t *testing.T
 	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	s, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"first"}})
 	if code != 0 {
 		t.Fatal(code)
@@ -256,7 +256,10 @@ func TestV1GroupAndDefaultRouteAreDistinct(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}, "v1": {Subscriptions: []string{"b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	r := router.New(cfg, reg)
-	for _, tc := range []struct{ path, want string }{{"/v1/responses", "a"}, {"/v1/v1/responses", "b"}} {
+	if _, code := r.Resolve("POST", "/v1/responses"); code != http.StatusNotFound {
+		t.Fatalf("bare route returned %d", code)
+	}
+	for _, tc := range []struct{ path, want string }{{"/default/v1/responses", "a"}, {"/v1/v1/responses", "b"}} {
 		route, code := r.Resolve("POST", tc.path)
 		if code != 0 {
 			t.Fatal(code)
@@ -276,7 +279,7 @@ func TestSessionThreadAliasTransitions(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	selectAccount := func(r *router.Router, thread, session string) (string, int) {
-		route, _ := r.Resolve("POST", "/v1/responses")
+		route, _ := r.Resolve("POST", "/default/v1/responses")
 		h := http.Header{}
 		if thread != "" {
 			h.Set("thread-id", thread)
@@ -308,7 +311,7 @@ func TestSharedSessionThreadsAndIndependentConflicts(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	selectAccount := func(r *router.Router, thread, session string) (string, int) {
-		route, _ := r.Resolve("POST", "/v1/responses")
+		route, _ := r.Resolve("POST", "/default/v1/responses")
 		h := http.Header{}
 		if thread != "" {
 			h.Set("thread-id", thread)
@@ -359,7 +362,7 @@ func TestAffinityNamespacesAndConcurrentRouters(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	r := router.New(cfg, reg)
-	route, _ := r.Resolve("POST", "/v1/responses")
+	route, _ := r.Resolve("POST", "/default/v1/responses")
 	selectHeader := func(route proxy.Route, h http.Header) (string, int) {
 		s, code := route.Select(context.Background(), h)
 		if code != 0 {
@@ -378,7 +381,7 @@ func TestAffinityNamespacesAndConcurrentRouters(t *testing.T) {
 	}
 	routes := make([]proxy.Route, 12)
 	for i := range routes {
-		routes[i], _ = router.New(cfg, reg).Resolve("POST", "/v1/responses")
+		routes[i], _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	}
 	results := make(chan string, len(routes))
 	for _, route := range routes {
@@ -397,7 +400,7 @@ func TestAffinityNamespacesAndConcurrentRouters(t *testing.T) {
 			t.Fatalf("concurrent bindings %s %s", first, got)
 		}
 	}
-	restarted, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	restarted, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if got, code := selectHeader(restarted, http.Header{"Session-Id": []string{"shared"}}); code != 0 || got != first {
 		t.Fatalf("restart %s %d", got, code)
 	}
@@ -410,7 +413,7 @@ func TestLegacyUntypedBindingFailsClosed(t *testing.T) {
 	}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
 	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}}}
-	route, _ := router.New(cfg, reg).Resolve("POST", "/v1/responses")
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"old-id"}}); code != http.StatusConflict {
 		t.Fatalf("legacy identity: %d", code)
 	}
@@ -421,7 +424,7 @@ func TestMaintenanceRevocationImmediatelyExcludesSubscription(t *testing.T) {
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	r := router.New(cfg, reg)
 	r.Revoke("a")
-	route, _ := r.Resolve("GET", "/v1/models")
+	route, _ := r.Resolve("GET", "/default/v1/models")
 	s, code := route.Select(context.Background(), nil)
 	if code != 0 {
 		t.Fatal(code)
@@ -447,7 +450,7 @@ func TestStopCredentialsWaitsForExchangeAndPreventsNewOnes(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
 	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
 	r := router.New(cfg, reg)
-	route, _ := r.Resolve("GET", "/v1/models")
+	route, _ := r.Resolve("GET", "/default/v1/models")
 	requestDone := make(chan struct{})
 	go func() { _, _ = route.Select(context.Background(), nil); close(requestDone) }()
 	<-c.entered
