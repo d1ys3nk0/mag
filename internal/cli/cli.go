@@ -25,10 +25,11 @@ const usage = `Usage:
   mag [--config PATH] auth NAME (--web | --device | --file PATH)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
-  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...]
+  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...] [--service [--legacy-group GROUP]]
+  mag keys rotate ID
   mag keys list
   mag keys revoke ID
-  mag migrate --stp-home PATH --mag-home PATH [--rollback]
+  mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]
   mag version`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
@@ -159,10 +160,12 @@ func migrate(args []string, out io.Writer) error {
 	stp := flags.String("stp-home", "", "")
 	mag := flags.String("mag-home", "", "")
 	rollback := flags.Bool("rollback", false, "")
+	stpAlias := flags.String("stp-alias", "", "")
+	magAlias := flags.String("mag-alias", "", "")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *stp == "" || *mag == "" {
-		return errors.New("use mag migrate --stp-home PATH --mag-home PATH [--rollback]")
+		return errors.New("use mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]")
 	}
-	if err := credential.Migrate(*stp, *mag, *rollback); err != nil {
+	if err := credential.MigrateAlias(*stp, *mag, *rollback, *stpAlias, *magAlias); err != nil {
 		return err
 	}
 	_, err := fmt.Fprintln(out, "State transfer complete")

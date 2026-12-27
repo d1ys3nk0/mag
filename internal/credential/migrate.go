@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/d1ys3nk0/mag/internal/affinity"
 	"github.com/zalando/go-keyring"
 )
 
@@ -39,6 +40,23 @@ func (r stateRoot) at(name string) string { return filepath.Join(r.path, name) }
 type transferLog struct {
 	Rollback bool
 	Phase    string
+	Aliases  aliasMapping
+}
+
+type aliasMapping struct {
+	STP string
+	MAG string
+}
+
+func (a aliasMapping) valid() bool {
+	return a == (aliasMapping{}) || (a.STP != a.MAG && migrationName.MatchString(a.STP) && migrationName.MatchString(a.MAG))
+}
+
+func (a aliasMapping) target(name string) string {
+	if name == a.STP {
+		return a.MAG
+	}
+	return name
 }
 
 type accountTransfer struct {
@@ -48,7 +66,17 @@ type accountTransfer struct {
 
 // Migrate transfers one stopped state root to the other. The legacy and current
 // binaries agree on per-account locks and refuse a regular file at credentials.
-func Migrate(stp, mag string, rollback bool) (result error) {
+func Migrate(stp, mag string, rollback bool) error {
+	return MigrateAlias(stp, mag, rollback, "", "")
+}
+
+// MigrateAlias records a reversible STP-to-MAG alias mapping. A retry or
+// rollback without explicit names uses the previously recorded names.
+func MigrateAlias(stp, mag string, rollback bool, stpAlias, magAlias string) (result error) {
+	requested := aliasMapping{STP: stpAlias, MAG: magAlias}
+	if !requested.valid() {
+		return errors.New("migration requires two distinct valid subscription aliases")
+	}
 	stp, mag, err := migrationRoots(stp, mag)
 	if err != nil {
 		return err
@@ -83,13 +111,23 @@ func Migrate(stp, mag string, rollback bool) (result error) {
 	raw, _, err := readRecord(logPath)
 	switch {
 	case err == nil:
-		if json.Unmarshal(raw, &log) != nil || (log.Phase != "prepare" && log.Phase != "published" && log.Phase != "complete") {
+		if json.Unmarshal(raw, &log) != nil || !log.Aliases.valid() || (log.Phase != "prepare" && log.Phase != "published" && log.Phase != "complete") {
 			return errors.New("invalid migration journal")
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	case rollback:
 		return errors.New("rollback requires a completed forward migration")
+	}
+	if log.Phase != "" && requested != (aliasMapping{}) && requested != log.Aliases {
+		return errors.New("migration aliases do not match the journal")
+	}
+	if log.Phase == "" {
+		log.Aliases = requested
+	}
+	mapping := log.Aliases
+	if rollback {
+		mapping = aliasMapping{STP: mapping.MAG, MAG: mapping.STP}
 	}
 	peers := [][2]string{{filepath.Join(stp, migrationPeer), mag}, {filepath.Join(mag, migrationPeer), stp}}
 	for _, peer := range peers {
@@ -134,8 +172,11 @@ func Migrate(stp, mag string, rollback bool) (result error) {
 		if err != nil {
 			return err
 		}
+		if mapping.STP != "" && (!slices.Contains(names, mapping.STP) || slices.Contains(names, mapping.MAG)) {
+			return errors.New("source must contain the old subscription alias and have no credential using the new alias")
+		}
 		for _, name := range names {
-			account, err := accountAt(src, dst, snapshot, name)
+			account, err := accountAt(src, dst, snapshot, name, mapping.target(name))
 			if err != nil {
 				return err
 			}
@@ -143,17 +184,25 @@ func Migrate(stp, mag string, rollback bool) (result error) {
 				return fmt.Errorf("subscription %q: %w", name, err)
 			}
 		}
+		if mapping.STP != "" {
+			if _, err := transferAffinityRecords(src.at("affinity"), mapping, func(string, []byte, os.FileMode) error {
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		for _, peer := range peers {
 			if err := putOnce(peer[0], []byte(peer[1]), 0600); err != nil {
 				return err
 			}
 		}
-		log = transferLog{Rollback: rollback, Phase: "prepare"}
+		log.Rollback = rollback
+		log.Phase = "prepare"
 		if err := saveTransferLog(logPath, log); err != nil {
 			return err
 		}
 	}
-	if err := stageTransfer(src, dst); err != nil {
+	if err := stageTransfer(src, dst, mapping); err != nil {
 		return err
 	}
 	log.Phase = "published"
@@ -315,8 +364,8 @@ func accountNames(dir string) ([]string, error) {
 	return names, nil
 }
 
-func accountAt(src, dst stateRoot, dir, name string) (accountTransfer, error) {
-	source, target := New(src.path, name), New(dst.path, name)
+func accountAt(src, dst stateRoot, dir, name, targetName string) (accountTransfer, error) {
+	source, target := New(src.path, name), New(dst.path, targetName)
 	source.dir = dir
 	mode, err := source.backend()
 	if err != nil {
@@ -376,7 +425,7 @@ func saveTransferLog(path string, log transferLog) error {
 	return writeMode(path, raw, 0600, migrationTemp+"*", os.Rename)
 }
 
-func stageTransfer(src, dst stateRoot) error {
+func stageTransfer(src, dst stateRoot, mapping aliasMapping) error {
 	source, snapshot := src.at("credentials"), src.at(sourceStage)
 	target, pending := dst.at("credentials"), dst.at(targetStage)
 
@@ -414,7 +463,7 @@ func stageTransfer(src, dst stateRoot) error {
 		return err
 	}
 	for _, name := range names {
-		a, err := accountAt(src, dst, snapshot, name)
+		a, err := accountAt(src, dst, snapshot, name, mapping.target(name))
 		if err != nil {
 			return err
 		}
@@ -429,7 +478,7 @@ func stageTransfer(src, dst stateRoot) error {
 	if err := sealDirectory(pending, mode); err != nil {
 		return err
 	}
-	if err := stageAffinity(src.at("affinity"), dst.at("affinity"), dst.at(affinityStage)); err != nil {
+	if err := stageAffinity(src.at("affinity"), dst.at("affinity"), dst.at(affinityStage), mapping); err != nil {
 		return err
 	}
 	if err := syncDirectory(dst.path); err != nil {
@@ -522,15 +571,11 @@ func finishTransfer(src, dst stateRoot, logPath string, log transferLog) error {
 	return saveTransferLog(logPath, log)
 }
 
-func stageAffinity(src, target, pending string) error {
+func stageAffinity(src, target, pending string, mapping aliasMapping) error {
 	mode, err := directory(src)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
 	}
@@ -543,25 +588,15 @@ func stageAffinity(src, target, pending string) error {
 	} else if err := makeStage(pending); err != nil {
 		return err
 	}
-	count := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		switch {
-		case strings.HasSuffix(name, ".lock"), strings.HasPrefix(name, ".group-"), strings.HasPrefix(name, ".binding-"):
-			continue
-		case !strings.HasSuffix(name, ".json"), !entry.Type().IsRegular():
-			return fmt.Errorf("unexpected entry in affinity directory: %s", name)
-		}
-		count++
-		from, to := filepath.Join(src, name), filepath.Join(pending, name)
+	count, err := transferAffinityRecords(src, mapping, func(name string, data []byte, mode os.FileMode) error {
+		to := filepath.Join(pending, name)
 		if targetErr == nil {
-			err = verifyRecord(from, to)
-		} else {
-			err = copyRecord(from, to)
+			return verifyContents(to, data, mode)
 		}
-		if err != nil {
-			return err
-		}
+		return putOnce(to, data, mode)
+	})
+	if err != nil {
+		return err
 	}
 	if err := verifyTree(pending, count); err != nil {
 		return err
@@ -573,6 +608,43 @@ func stageAffinity(src, target, pending string) error {
 		return nil
 	}
 	return os.Rename(pending, target)
+}
+
+func transferAffinityRecords(src string, mapping aliasMapping, consume func(string, []byte, os.FileMode) error) (int, error) {
+	if _, err := directory(src); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasSuffix(name, ".lock"), strings.HasPrefix(name, ".group-"), strings.HasPrefix(name, ".binding-"):
+			continue
+		case !strings.HasSuffix(name, ".json"), !entry.Type().IsRegular():
+			return 0, fmt.Errorf("unexpected entry in affinity directory: %s", name)
+		}
+		data, mode, err := readRecord(filepath.Join(src, name))
+		if err != nil {
+			return 0, err
+		}
+		if mapping.STP != "" {
+			data, err = affinity.RenameSubscription(name, data, mapping.STP, mapping.MAG)
+			if err != nil {
+				return 0, fmt.Errorf("cannot rename affinity record %s: %w", name, err)
+			}
+		}
+		if err := consume(name, data, mode); err != nil {
+			return 0, err
+		}
+		count++
+	}
+	return count, nil
 }
 
 // A killed writer can leave temporary files before publishing their final names.
@@ -651,14 +723,6 @@ func copyRecord(src, dst string) error {
 		return err
 	}
 	return putOnce(dst, data, mode)
-}
-
-func verifyRecord(src, dst string) error {
-	data, mode, err := readRecord(src)
-	if err != nil {
-		return err
-	}
-	return verifyContents(dst, data, mode)
 }
 
 func verifyContents(path string, data []byte, mode os.FileMode) error {

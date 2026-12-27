@@ -300,3 +300,102 @@ func TestMigrationResumesPublishedJournalWithoutReplayingSnapshot(t *testing.T) 
 		t.Fatalf("published source snapshot was not retired: %v", err)
 	}
 }
+
+func TestAliasMigrationRestoresLatestCredentialsAndAllBindingScopes(t *testing.T) {
+	keyring.MockInit()
+	defer keyring.MockRestore()
+	for _, backend := range []string{"file", "keyring"} {
+		t.Run(backend, func(t *testing.T) {
+			stp, mag := migrationHomes(t)
+			t.Setenv("MAG_CREDENTIAL_STORE", backend)
+			if err := credential.New(stp, "main").Save([]byte("original session")); err != nil {
+				t.Fatal(err)
+			}
+			if backend == "keyring" {
+				copySTPKey(t, stp, "main", false)
+			}
+			legacy := affinity.Binding{Subscription: "main", Account: "same-account"}
+			bind(t, stp, "legacy-thread", legacy)
+			if err := affinity.New(stp).Put("default", "untyped", legacy); err != nil {
+				t.Fatal(err)
+			}
+			if err := credential.MigrateAlias(stp, mag, false, "main", "wrk01"); err != nil {
+				t.Fatal(err)
+			}
+			store := credential.New(mag, "wrk01")
+			got, err := store.Load()
+			if err != nil || string(got) != "original session" {
+				t.Fatalf("renamed credential mismatch: %v", err)
+			}
+			if err := store.Save([]byte("refreshed session")); err != nil {
+				t.Fatal(err)
+			}
+			if err := credential.MigrateAlias(stp, mag, false, "main", "unexpected"); err == nil {
+				t.Fatal("completed transfer accepted a conflicting mapping")
+			}
+			if err := credential.Migrate(stp, mag, false); err != nil {
+				t.Fatal(err)
+			}
+			current := affinity.Binding{Subscription: "wrk01", Account: legacy.Account}
+			assertBinding(t, mag, "legacy-thread", current)
+			if b, ok, err := affinity.New(mag).Get("default", "untyped"); err != nil || !ok || b != current {
+				t.Fatalf("untyped legacy record was lost: %v", err)
+			}
+
+			owned := func(home string, binding affinity.Binding) affinity.Binding {
+				t.Helper()
+				b, err := affinity.New(home).ReconcileOwner(t.Context(), "default", "owner", "new", "", func(existing *affinity.Binding) (affinity.Binding, error) {
+					if existing != nil {
+						return *existing, nil
+					}
+					if binding == (affinity.Binding{}) {
+						return affinity.Binding{}, errors.New("missing owner binding")
+					}
+					return binding, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			owned(mag, current)
+			if err := credential.Migrate(stp, mag, true); err != nil {
+				t.Fatal(err)
+			}
+			if backend == "keyring" {
+				copySTPKey(t, stp, "main", true)
+			}
+			got, err = credential.New(stp, "main").Load()
+			if err != nil || string(got) != "refreshed session" {
+				t.Fatalf("rollback did not restore the latest credential: %v", err)
+			}
+			if backend == "keyring" {
+				copySTPKey(t, stp, "main", false)
+			}
+			assertBinding(t, stp, "legacy-thread", legacy)
+			if b := owned(stp, affinity.Binding{}); b != legacy {
+				t.Fatalf("rollback lost or changed the scope: %+v", b)
+			}
+			if err := credential.Migrate(stp, mag, false); err != nil {
+				t.Fatal(err)
+			}
+			if b := owned(mag, affinity.Binding{}); b != current {
+				t.Fatalf("subsequent transfer lost or changed the scope: %+v", b)
+			}
+		})
+	}
+}
+
+func TestAliasCollisionLeavesOriginalCredentialAccessible(t *testing.T) {
+	stp, mag := migrationHomes(t)
+	seed(t, stp, "file", "synthetic active")
+	bind(t, stp, "existing", affinity.Binding{Subscription: "wrk01", Account: "unrelated"})
+	if err := credential.MigrateAlias(stp, mag, false, "work", "wrk01"); err == nil {
+		t.Fatal("migration would conflate two aliases on rollback")
+	}
+	assertCredential(t, stp, "synthetic active")
+	if err := credential.MigrateAlias(stp, mag, false, "work", "wrk02"); err != nil {
+		t.Fatal(err)
+	}
+	assertBinding(t, mag, "existing", affinity.Binding{Subscription: "wrk01", Account: "unrelated"})
+}

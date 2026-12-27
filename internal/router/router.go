@@ -114,7 +114,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 	}
 	var selected proxy.Source
 	status := 0
-	_, err := r.bindings.ReconcileContext(ctx, group, thread, session, func(existing *affinity.Binding) (affinity.Binding, error) {
+	chooseBinding := func(existing *affinity.Binding) (affinity.Binding, error) {
 		if existing != nil {
 			if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
 				status = http.StatusBadRequest
@@ -132,7 +132,19 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			return affinity.Binding{}, errors.New("subscription unavailable")
 		}
 		return b, nil
-	})
+	}
+	key := AuthenticatedKey(ctx)
+	var err error
+	switch {
+	case key.Service && key.LegacyGroup != "":
+		_, err = r.bindings.ReconcileContext(ctx, key.LegacyGroup, thread, session, chooseBinding)
+	case key.OwnerID != "":
+		_, err = r.bindings.ReconcileOwner(ctx, group, key.OwnerID, thread, session, chooseBinding)
+	case key.ID != "":
+		_, err = r.bindings.ReconcileOwner(ctx, group, "legacy:"+key.ID, thread, session, chooseBinding)
+	default:
+		_, err = r.bindings.ReconcileContext(ctx, group, thread, session, chooseBinding)
+	}
 	if err != nil {
 		if status != 0 {
 			return nil, status

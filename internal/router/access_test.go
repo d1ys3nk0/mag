@@ -1,6 +1,7 @@
 package router_test
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/d1ys3nk0/mag/internal/affinity"
 	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/proxy"
@@ -136,4 +138,80 @@ func TestScopedKeysBeforeProviderAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("GET", "/personal/v1/models", personalSecret, 401)
+}
+
+func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T) {
+	root := t.TempDir()
+	keys := clientkey.Open(root)
+	first, firstSecret, err := keys.Create("Same name", []string{"default", "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, secondSecret, err := keys.Create("Same name", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, serviceSecret, err := keys.CreateService("LiteLLM", []string{"litellm"}, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := config.Group{Subscriptions: []string{"a", "b"}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": group, "other": {Subscriptions: []string{"b"}}, "litellm": group}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	if _, err := affinity.New(root).Reconcile("default", "shared", "shared", func(*affinity.Binding) (affinity.Binding, error) {
+		return affinity.Binding{Subscription: "b", Account: "b"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := router.New(cfg, reg)
+	check := func(group, secret string, withThread bool, status int, account string) {
+		t.Helper()
+		handle := r.RequireKey(keys, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			route, code := r.Resolve(req.Method, req.URL.Path)
+			if code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+			source, code := route.Select(req.Context(), req.Header)
+			if code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+			auth, _, err := source.Authorization(req.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.WriteString(w, auth.Get("Chatgpt-Account-Id"))
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/"+group+"/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Owner-Id", second.OwnerID)
+		req.Header.Set("Session-Id", "shared")
+		if withThread {
+			req.Header.Set("Thread-Id", "shared")
+		}
+		response := httptest.NewRecorder()
+		handle.ServeHTTP(response, req)
+		if response.Code != status || (account != "" && response.Body.String() != account) {
+			t.Fatalf("group %s got status %d and account %q, want %d and %q", group, response.Code, response.Body.String(), status, account)
+		}
+	}
+	check("default", firstSecret, true, 200, "a")
+	check("default", secondSecret, true, 200, "b")
+	check("litellm", serviceSecret, true, 200, "b")
+	check("default", serviceSecret, true, 401, "")
+	check("litellm", firstSecret, true, 401, "")
+	check("other", firstSecret, true, 200, "b")
+	_, replacement, err := keys.Replace(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.RevokeManaged(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	r = router.New(cfg, reg)
+	check("default", replacement, false, 200, "a")
+	check("default", firstSecret, true, 401, "")
+	check("default", secondSecret, false, 200, "b")
 }

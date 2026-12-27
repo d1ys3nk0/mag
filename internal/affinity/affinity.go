@@ -105,6 +105,17 @@ func (s *Store) Reconcile(group, thread, session string, selectBinding func(*Bin
 
 // ReconcileContext stops canceled work while waiting for the group lock.
 func (s *Store) ReconcileContext(ctx context.Context, group, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
+	return s.reconcile(ctx, group, "", thread, session, selectBinding)
+}
+
+func (s *Store) ReconcileOwner(ctx context.Context, group, owner, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
+	if owner == "" {
+		return Binding{}, errors.New("owner is required for scoped affinity")
+	}
+	return s.reconcile(ctx, group, owner, thread, session, selectBinding)
+}
+
+func (s *Store) reconcile(ctx context.Context, group, owner, thread, session string, selectBinding func(*Binding) (Binding, error)) (Binding, error) {
 	if err := ctx.Err(); err != nil {
 		return Binding{}, err
 	}
@@ -112,6 +123,9 @@ func (s *Store) ReconcileContext(ctx context.Context, group, thread, session str
 		return Binding{}, err
 	}
 	groupKey := hashID("group", group)
+	if owner != "" {
+		groupKey = hashID("owner", groupKey+hashID("owner", owner))
+	}
 	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return Binding{}, err
@@ -145,7 +159,7 @@ func (s *Store) ReconcileContext(ctx context.Context, group, thread, session str
 		id    string
 		known bool
 	}{{thread, hasThread}, {session, hasSession}} {
-		if item.id != "" && !item.known {
+		if owner == "" && item.id != "" && !item.known {
 			if _, found, err := s.Get(group, item.id); err != nil {
 				return Binding{}, err
 			} else if found {

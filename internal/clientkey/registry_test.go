@@ -94,3 +94,35 @@ func TestBootstrapUnderTraversalOnlyAncestor(t *testing.T) {
 		t.Fatal("issued key was not persisted")
 	}
 }
+
+func TestReplacementPreservesAuthenticatedOwner(t *testing.T) {
+	root := t.TempDir()
+	keys := clientkey.Open(root)
+	original, secret, err := keys.Create("Same name", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := keys.Create("Same name", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, replacementSecret, err := keys.Replace(original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.OwnerID == "" || original.OwnerID == other.OwnerID || replacement.OwnerID != original.OwnerID || replacement.ID == original.ID {
+		t.Fatal("replacement and duplicate display name did not retain separate ownership")
+	}
+	if err := keys.Revoke(original.ID); err != nil {
+		t.Fatal(err)
+	}
+	reopened := clientkey.Open(root)
+	denied, err := reopened.Authenticate(secret, "default")
+	if err != nil || denied.ID != "" {
+		t.Fatalf("revoked credential survived restart: %v", err)
+	}
+	admitted, err := reopened.Authenticate(replacementSecret, "default")
+	if err != nil || admitted.ID != replacement.ID || admitted.OwnerID != original.OwnerID {
+		t.Fatalf("replacement owner was not retained: %v", err)
+	}
+}

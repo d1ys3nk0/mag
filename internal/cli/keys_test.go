@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/d1ys3nk0/mag/internal/cli"
+	"github.com/d1ys3nk0/mag/internal/clientkey"
 )
 
 func TestKeysOfflineLifecycle(t *testing.T) {
@@ -39,12 +40,26 @@ func TestKeysOfflineLifecycle(t *testing.T) {
 		}
 		return created.ID, created.Secret
 	}
-	service, serviceSecret := create("LiteLLM", "--group", "default")
+	service, serviceSecret := create("LiteLLM", "--service", "--legacy-group", "default", "--group", "default")
 	personal, personalSecret := create("Operator", "--group", "default", "--group", "personal")
 	listed, err := run("list")
 	if err != nil || !bytes.Contains(listed, []byte(service)) || !bytes.Contains(listed, []byte(personal)) ||
 		bytes.Contains(listed, []byte(serviceSecret)) || bytes.Contains(listed, []byte(personalSecret)) {
 		t.Fatalf("listing failed or exposed a secret: %v", err)
+	}
+	out, err := run("rotate", personal)
+	var replacement struct {
+		clientkey.Key
+		Secret string
+	}
+	var grants []clientkey.Key
+	if err != nil || json.Unmarshal(out, &replacement) != nil || json.Unmarshal(listed, &grants) != nil {
+		t.Fatalf("rotation failed: %v", err)
+	}
+	for _, grant := range grants {
+		if grant.ID == personal && (replacement.ID == personal || grant.OwnerID != replacement.OwnerID || grant.OwnerID == "" || replacement.Secret == "") {
+			t.Fatal("rotation did not issue a replacement for the same owner")
+		}
 	}
 	if _, err := run("revoke", service); err != nil {
 		t.Fatal(err)

@@ -12,8 +12,13 @@ type keyIdentity struct{}
 
 // KeyID returns the admitted client key identity for this request.
 func KeyID(ctx context.Context) string {
-	id, _ := ctx.Value(keyIdentity{}).(string)
-	return id
+	return AuthenticatedKey(ctx).ID
+}
+
+// AuthenticatedKey returns the grant associated with this request by AdmitKey.
+func AuthenticatedKey(ctx context.Context) clientkey.Key {
+	key, _ := ctx.Value(keyIdentity{}).(clientkey.Key)
+	return key
 }
 
 func groupPath(path string) (group, normalized string, ok bool) {
@@ -44,9 +49,9 @@ func (r *Router) AdmitKey(keys clientkey.Registry, w http.ResponseWriter, req *h
 	if len(auth) == 1 {
 		scheme, token, found := strings.Cut(auth[0], " ")
 		if found && strings.EqualFold(scheme, "Bearer") {
-			if id, err := keys.Authorize(token, group); err == nil && id != "" {
-				ctx := context.WithValue(req.Context(), keyIdentity{}, id)
-				return req.WithContext(ctx), id
+			if key, err := keys.Authenticate(token, group); err == nil && key.ID != "" {
+				ctx := context.WithValue(req.Context(), keyIdentity{}, key)
+				return req.WithContext(ctx), key.ID
 			}
 		}
 	}

@@ -62,10 +62,11 @@ groups:
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
 | `mag status [NAME] [--json]` | Show subscription usage and group readiness |
 | `mag keys create --name NAME --group GROUP` | Issue a scoped client key and print its secret once |
-| `mag keys list` | List key IDs, names and scopes |
+| `mag keys list` | List key IDs, owner IDs, display names and scopes |
+| `mag keys rotate ID` | Issue a replacement for the same owner and scopes |
 | `mag keys revoke ID` | Remove a client key from the registry |
 | `mag run` | Validate subscriptions and serve configured groups |
-| `mag migrate --stp-home PATH --mag-home PATH [--rollback]` | Transfer offline state between STP and MAG |
+| `mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]` | Transfer offline state between STP and MAG |
 | `mag version` | Print version and revision |
 
 The old `add`, `del`, `list`, positional `run NAME` and listener flags are removed. Declare the existing subscription name in YAML, set the server options there and use `mag run`. `logout` deletes stored credentials. See [Migrate from STP](#migrate-from-stp) to reuse existing sign-ins and conversation bindings.
@@ -81,13 +82,16 @@ Keep the state directory writable and persistent so rotated credentials survive 
 Use the same MAG release for the CLI and the server, with the same `MAG_HOME` and OS user. Stop MAG before replacing the server and CLI together during an upgrade. Create keys with the server running or stopped, even before signing in to ChatGPT. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
 
 ```sh
-mag --config ./config.yaml keys create --name "LiteLLM service" --group employees
-mag --config ./config.yaml keys create --name "Operator" --group personal
+mag --config ./config.yaml keys create --name "LiteLLM service" --service --group litellm
+mag --config ./config.yaml keys create --name "Operator" --group default
 mag keys list
+mag keys rotate ID
 mag keys revoke ID
 ```
 
-Creation prints JSON with the key ID, name, groups and secret. Capture the secret directly into protected storage. Listing returns JSON with only IDs, names and groups. It normally reads through the running service over a private Unix socket for the state directory. If the service or socket is unavailable, it reads the registry file directly. Replace a lost key by creating a new one and revoking the old ID. For routine rotation, install the replacement in the client before revoking the previous ID. If the command reports an error after saving, inspect the list before retrying.
+Creation prints JSON with the key ID, stable owner ID, display name, groups and secret. Capture the secret directly into protected storage. Listing returns metadata through the running service's private Unix socket or reads the registry file when the socket is unavailable. Use `keys rotate ID` to issue a replacement for the same owner and scopes. Install the replacement in the client, verify access and revoke the previous ID. If the previous key was compromised, revoke it as soon as the replacement is secured. If output fails after saving a key, inspect the list before retrying.
+
+Conversation bindings use the URL group, authenticated owner ID and thread or session identifier. Display names may repeat. Replacement keys retain the owner's bindings. Keys issued before owner IDs were introduced still authenticate with their original scopes and start a per-key binding namespace. Issue separate owned keys for their users and revoke the legacy keys.
 
 When MAG is running, revocation succeeds only after the server saves the denial and closes active requests and WebSockets for that key. This includes WebSockets waiting for another turn. If the CLI cannot confirm completion, retry with the same ID. If the service remains unavailable, stop MAG completely and retry offline before restarting it. Keys created while MAG is running work immediately, including after revoking the last key.
 
@@ -102,10 +106,12 @@ The registry stores hashes in an owner-only file in the state directory. Use a p
 3. Use the exact absolute state paths seen by the binaries. The initial MAG directory must be unused, and its parent must exist. Use private state directories on local filesystems that support advisory locks and atomic path exchange, such as APFS or ext4. Run the command from the OS environment where those state paths and, if applicable, the keyring are available.
 
    ```sh
-   mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag
+   mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag \
+  --stp-alias main --mag-alias wrk01
    ```
 
-4. Keep subscription and group names in the MAG configuration so existing bindings still resolve. Update any `STP_*` environment settings to their `MAG_*` equivalents. Point `MAG_HOME` at the destination. Remove the old listener token configuration and issue a new key for the existing group using `mag keys create --name "Codex" --group GROUP`. Set the client key and URL to `/<group>/v1` as shown in [Connect Codex](#connect-codex). Run `mag status` to confirm that the migrated subscriptions are ready, then start `mag run` and resume an existing conversation to check its account binding.
+4. Use the resulting subscription aliases in the MAG configuration and keep the `default` group for direct clients. A rename is optional. Omit both alias flags to keep all subscription names on the initial transfer. Update `STP_*` environment settings to their `MAG_*` equivalents and point `MAG_HOME` at the destination. Remove the old listener token configuration.
+5. Issue a direct key for each authorized owner in `default`. For an existing LiteLLM group moving from STP's `default` URL group, issue one scoped service key with `mag keys create --name "LiteLLM service" --service --group litellm --legacy-group default`. The legacy group option grants this service owner access to the old conversation binding namespace. Use that option only for the existing integration trusted to resume those conversations. Run `mag status`, start `mag run`, then verify direct access and resume a known conversation through the service route.
 
 The command transfers named credentials and persistent bindings offline. It preserves existing file or keyring storage per subscription and verifies staged credentials before publishing them and retiring old entries. It refuses live account locks and conflicting destination state. The retired root keeps its lock directory and a small file at `credentials` that prevents the old service from opening the store. Keep both roots and their `.mag-transfer.*` files for restart recovery and rollback.
 
@@ -119,7 +125,7 @@ Stop MAG and disable automatic restarts. Wait for in-flight requests and renewal
 mag migrate --stp-home /absolute/path/to/stp --mag-home /absolute/path/to/mag --rollback
 ```
 
-Rollback publishes the current MAG credentials and bindings to STP, including tokens rotated since cutover. Use the original STP binary and configuration, set `STP_HOME` to the STP root, and check `stp status` before restarting. A pre-migration backup may contain a refresh token that has already rotated. Recover an interrupted rollback by rerunning the rollback command against the same roots.
+Rollback uses the journal to restore the original subscription alias and publishes current MAG credentials and bindings to STP, including tokens rotated since cutover. Owner-scoped MAG bindings stay isolated from the legacy group namespace. MAG client grants stay in `MAG_HOME`. Use the original STP binary and configuration, set `STP_HOME` to the STP root, and check `stp status` before restarting. A pre-migration backup may contain a refresh token that has already rotated. Recover an interrupted rollback by rerunning the rollback command against the same roots.
 
 ## Connect Codex
 

@@ -15,7 +15,7 @@ func TestMigrateRepeatedAndRestoresCurrentState(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for name, data := range map[string]string{"work.backend": "file", "work.json": "synthetic original"} {
+	for name, data := range map[string]string{"main.backend": "file", "main.json": "synthetic original"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -31,8 +31,8 @@ func TestMigrateRepeatedAndRestoresCurrentState(t *testing.T) {
 			t.Fatal("migration exposed credential data")
 		}
 	}
-	migrate(args)
-	magCredential := filepath.Join(mag, "credentials", "work.json")
+	migrate(append(args, "--stp-alias", "main", "--mag-alias", "wrk01"))
+	magCredential := filepath.Join(mag, "credentials", "wrk01.json")
 	if got, err := os.ReadFile(magCredential); err != nil || string(got) != "synthetic original" {
 		t.Fatalf("destination credential mismatch: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestMigrateRepeatedAndRestoresCurrentState(t *testing.T) {
 	}
 	migrate(args)
 	migrate(append(args, "--rollback"))
-	if got, err := os.ReadFile(filepath.Join(dir, "work.json")); err != nil || string(got) != "synthetic rotated" {
+	if got, err := os.ReadFile(filepath.Join(dir, "main.json")); err != nil || string(got) != "synthetic rotated" {
 		t.Fatalf("rollback credential mismatch: %v", err)
 	}
 	if info, err := os.Stat(filepath.Join(mag, "credentials")); err != nil || info.IsDir() {

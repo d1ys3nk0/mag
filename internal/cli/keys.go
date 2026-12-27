@@ -24,7 +24,7 @@ func keys(configPath string, args []string, out io.Writer) error {
 		if len(args) != 0 {
 			return invalid
 		}
-	case "revoke":
+	case "revoke", "rotate":
 		if len(args) != 1 || args[0] == "" {
 			return invalid
 		}
@@ -37,8 +37,12 @@ func keys(configPath string, args []string, out io.Writer) error {
 		return err
 	}
 	registry := clientkey.Open(root)
-	if command == "revoke" {
+	switch command {
+	case "revoke":
 		return registry.RevokeManaged(args[0])
+	case "rotate":
+		key, secret, err := registry.Replace(args[0])
+		return writeIssuedKey(out, key, secret, err)
 	}
 	keys, handled, err := registry.ListLive()
 	if !handled {
@@ -54,6 +58,8 @@ func createKey(configPath string, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("keys create", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	name := flags.String("name", "", "")
+	service := flags.Bool("service", false, "")
+	legacyGroup := flags.String("legacy-group", "", "")
 	var groups []string
 	flags.Func("group", "", func(group string) error {
 		groups = append(groups, group)
@@ -61,6 +67,9 @@ func createKey(configPath string, args []string, out io.Writer) error {
 	})
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || len(groups) == 0 {
 		return errors.New("keys create requires --name NAME and one or more --group GROUP")
+	}
+	if *legacyGroup != "" && (!*service || len(groups) != 1) {
+		return errors.New("legacy group requires a service key with exactly one group scope")
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -75,7 +84,16 @@ func createKey(configPath string, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	key, secret, err := clientkey.Open(root).Create(*name, groups)
+	registry := clientkey.Open(root)
+	if *service {
+		key, secret, err := registry.CreateService(*name, groups, *legacyGroup)
+		return writeIssuedKey(out, key, secret, err)
+	}
+	key, secret, err := registry.Create(*name, groups)
+	return writeIssuedKey(out, key, secret, err)
+}
+
+func writeIssuedKey(out io.Writer, key clientkey.Key, secret string, err error) error {
 	if err != nil {
 		return err
 	}
