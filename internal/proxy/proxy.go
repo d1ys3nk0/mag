@@ -43,11 +43,14 @@ func New(source Source, key string) http.Handler {
 type Route struct {
 	// DeferredWebSocket permits canonical first-frame identity for a pooled upgrade.
 	DeferredWebSocket bool
-	LiteLLMCompat     bool
-	Path              string
-	Target            *url.URL
-	Models            interface{ Allows(string) bool }
-	Select            func(context.Context, http.Header) (Source, int)
+
+	// BindWebSocketFrames preserves upstream negotiation before binding a fixed subscription.
+	BindWebSocketFrames bool
+	LiteLLMCompat       bool
+	Path                string
+	Target              *url.URL
+	Models              interface{ Allows(string) bool }
+	Select              func(context.Context, http.Header) (Source, int)
 }
 type Resolve func(method, path string) (Route, int)
 
@@ -140,7 +143,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if route.DeferredWebSocket && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 		len(r.Header.Values("Thread-Id")) == 0 && len(r.Header.Values("Session-Id")) == 0 {
-		h.restrictedWebSocket(w, r, target, nil, nil, 0, route.Models, &route)
+		h.restrictedWebSocket(w, r, target, nil, nil, 0, route, true)
 		return
 	}
 	source, auth, generation, status := authorizeRoute(r.Context(), route, r.Header)
@@ -148,8 +151,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
-	if (route.Models != nil || h.record != nil) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models, nil)
+	if (route.Models != nil || h.record != nil || route.BindWebSocketFrames) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
 	}
 	var upgraded *upgradeBody

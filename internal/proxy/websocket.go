@@ -19,7 +19,8 @@ import (
 
 const deferredFrameTimeout = 5 * time.Second
 
-func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, models modelPolicy, deferred *Route) {
+func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, route Route, deferred bool) {
+	models := route.Models
 	observation := &wsObservation{ctx: r.Context(), record: h.record, models: models}
 	outcome := "error"
 	connected := false
@@ -43,11 +44,11 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	}()
 	var client *websocket.Conn
 	var first []byte
-	var identity frameIdentity
+	identity := frameIdentity{thread: r.Header.Get("Thread-Id"), session: r.Header.Get("Session-Id")}
 	var queued <-chan webSocketMessage
 	var relayReady chan struct{}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	if deferred != nil {
+	if deferred {
 		if len(websocket.Subprotocols(r)) != 0 {
 			http.Error(w, "mag: unsupported deferred upgrade subprotocol", http.StatusBadRequest)
 			return
@@ -105,7 +106,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			}
 		})
 		var status int
-		source, auth, generation, status = authorizeRoute(ctx, *deferred, selectionHeaders)
+		source, auth, generation, status = authorizeRoute(ctx, route, selectionHeaders)
 		stopDeadline()
 		expired := ctx.Err() != nil
 		cancel()
@@ -174,7 +175,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			if response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
-			if deferred != nil {
+			if deferred {
 				closeWebSocketPolicy(client, "upstream upgrade refused")
 				return
 			}
@@ -193,7 +194,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 		notifyUnavailable(source)
-		if deferred != nil {
+		if deferred {
 			closeWebSocketPolicy(client, "upstream unavailable")
 			return
 		}
@@ -241,7 +242,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return to.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
 		})
 	}
-	if deferred == nil {
+	if !deferred {
 		relayControls(client, upstream)
 		relayControls(upstream, client)
 	} else {
@@ -290,7 +291,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			}
 		}
 		kind, payload := message.kind, message.payload
-		if kind != websocket.TextMessage && (models != nil || deferred != nil) {
+		if kind != websocket.TextMessage && (models != nil || deferred) {
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "unsupported message"), time.Now().Add(time.Second))
 			break
 		}
@@ -298,7 +299,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		if kind == websocket.TextMessage {
 			typ, ok = fieldString(payload, "type")
 		}
-		if !ok && (models != nil || deferred != nil) {
+		if !ok && (models != nil || deferred) {
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid message"), time.Now().Add(time.Second))
 			break
 		}
@@ -308,12 +309,38 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				break
 			}
 		}
-		if deferred != nil && typ == "response.create" {
+		if (deferred || route.BindWebSocketFrames) && typ == "response.create" {
 			next, err := readFrameIdentity(payload)
-			if err != nil || (next.thread != "" && next.thread != identity.thread) ||
-				(next.session != "" && next.session != identity.session) {
+			if err != nil || (next.thread != "" && identity.thread != "" && next.thread != identity.thread) ||
+				(next.session != "" && identity.session != "" && next.session != identity.session) {
 				closeWebSocketPolicy(client, "conflicting conversation identity")
 				break
+			}
+			if next.thread == "" {
+				next.thread = identity.thread
+			}
+			if next.session == "" {
+				next.session = identity.session
+			}
+			if next != identity {
+				if deferred {
+					closeWebSocketPolicy(client, "conflicting conversation identity")
+					break
+				}
+				// Bind against the account used for the established upstream socket.
+				// A replacement account must not inherit the conversation.
+				headers := r.Header.Clone()
+				headers.Set("Thread-Id", next.thread)
+				headers.Set("Session-Id", next.session)
+				headers.Set("Chatgpt-Account-Id", auth.Get("Chatgpt-Account-Id"))
+				ctx, cancel := context.WithTimeout(r.Context(), deferredFrameTimeout)
+				_, status := route.Select(ctx, headers)
+				cancel()
+				if status != 0 {
+					closeWebSocketPolicy(client, http.StatusText(status))
+					break
+				}
+				identity = next
 			}
 		}
 		if typ == "response.create" && !observation.start(payload) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/affinity"
 	"github.com/d1ys3nk0/mag/internal/clientkey"
@@ -214,4 +215,100 @@ func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T)
 	check("default", replacement, false, 200, "a")
 	check("default", firstSecret, true, 401, "")
 	check("default", secondSecret, false, 200, "b")
+}
+
+func TestSingleSubscriptionWebSocketBindsFrameIdentityToOwner(t *testing.T) {
+	var generations atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{Subprotocols: []string{"responses.test"}}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			kind, payload, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			generations.Add(1)
+			if ws.WriteMessage(kind, payload) != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	keys := clientkey.Open(root)
+	first, firstSecret, err := keys.Create("first", []string{"direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secondSecret, err := keys.Create("second", []string{"direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(account string) *httptest.Server {
+		cfg := &config.Config{Groups: map[string]config.Group{"direct": {Subscriptions: []string{"single"}}}}
+		reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{
+			"single": {Client: &accessSource{fake: fake{account}, target: target}},
+		}}
+		routes := router.New(cfg, reg)
+		return httptest.NewServer(routes.RequireKey(keys, proxy.NewRouter(routes.Resolve, "")))
+	}
+	send := func(server *httptest.Server, secret, frame string, allowed bool) {
+		t.Helper()
+		dialer := websocket.Dialer{Subprotocols: []string{"unsupported", "responses.test"}, HandshakeTimeout: 5 * time.Second}
+		ws, _, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/direct/v1/responses", http.Header{"Authorization": {"Bearer " + secret}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.Close()
+		if ws.Subprotocol() != "responses.test" {
+			t.Fatalf("unexpected subprotocol %q", ws.Subprotocol())
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := ws.ReadMessage()
+		if allowed {
+			if err != nil || string(payload) != frame {
+				t.Fatalf("expected unchanged frame, got %q: %v", payload, err)
+			}
+		} else if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+			t.Fatalf("expected policy close, got %q: %v", payload, err)
+		}
+	}
+
+	const identified = `{"type":"response.create","client_metadata":{"thread_id":"shared-thread","session_id":"shared-session"}}`
+	const anonymous = `{"type":"response.create"}`
+	before := start("original-account")
+	defer before.Close()
+	send(before, firstSecret, identified, true)
+	before.Close()
+	_, replacement, err := keys.Replace(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.RevokeManaged(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	restarted := start("original-account")
+	defer restarted.Close()
+	send(restarted, replacement, identified, true)
+	restarted.Close()
+
+	reconfigured := start("different-account")
+	defer reconfigured.Close()
+	send(reconfigured, replacement, identified, false)
+	send(reconfigured, secondSecret, identified, true)
+	send(reconfigured, replacement, anonymous, true)
+	if got := generations.Load(); got != 4 {
+		t.Fatalf("upstream received %d frames, want 4", got)
+	}
 }
