@@ -16,7 +16,7 @@ const maxPayload = 64 << 20
 
 type modelPolicy interface{ Allows(string) bool }
 
-func inspectRequest(r *http.Request, policy modelPolicy) int {
+func inspectRequest(r *http.Request, policy modelPolicy, observed *turn) int {
 	enc := r.Header.Values("Content-Encoding")
 	if len(enc) > 1 {
 		return http.StatusUnsupportedMediaType
@@ -69,6 +69,9 @@ func inspectRequest(r *http.Request, policy modelPolicy) int {
 	}
 	if !policy.Allows(model) {
 		return http.StatusForbidden
+	}
+	if observed != nil {
+		observed.model = model
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	r.ContentLength = int64(len(raw))

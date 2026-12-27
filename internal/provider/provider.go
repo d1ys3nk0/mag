@@ -29,10 +29,12 @@ type Client interface {
 }
 
 type Status struct {
-	Account string   `json:"account,omitempty"`
-	Plan    string   `json:"plan,omitempty"`
-	Windows []Window `json:"windows,omitempty"`
-	Credits string   `json:"credits,omitempty"`
+	Account  string        `json:"account,omitempty"`
+	Plan     string        `json:"plan,omitempty"`
+	Windows  []Window      `json:"windows,omitempty"`
+	Credits  string        `json:"credits,omitempty"`
+	Usage    []UsageSample `json:"-"`
+	UsageErr error         `json:"-"`
 }
 
 type Window struct {
@@ -58,4 +60,41 @@ const (
 type CredentialEvent struct {
 	Kind  string
 	Delay time.Duration
+}
+
+type UsageSample struct {
+	Name   string
+	Value  float64
+	Labels map[string]string
+}
+
+type UsageError struct {
+	Reason string
+	Err    error
+}
+
+func (e UsageError) Error() string { return e.Err.Error() }
+func (e UsageError) Unwrap() error { return e.Err }
+
+func UsageErrorReason(err error) string {
+	var lookup UsageError
+	switch {
+	case errors.As(err, &lookup):
+		return lookup.Reason
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, ErrReauthenticate):
+		return "auth"
+	case err == nil:
+		return "invalid"
+	default:
+		return "file"
+	}
+}
+
+type UsageReading struct {
+	Samples  []UsageSample
+	Error    error
+	Finished time.Time
+	Duration time.Duration
 }

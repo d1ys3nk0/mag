@@ -28,6 +28,7 @@ type handler struct {
 	resolve   Resolve
 	key       string
 	transport *http.Transport
+	record    Recorder
 }
 
 // New creates a proxy. A non-empty key requires incoming bearer authentication.
@@ -51,7 +52,11 @@ type Resolve func(method, path string) (Route, int)
 
 // NewRouter creates a proxy with dynamic routing.
 func NewRouter(resolve Resolve, key string) http.Handler {
-	return &handler{resolve: resolve, key: key, transport: &http.Transport{
+	return NewObservedRouter(resolve, key, nil)
+}
+
+func NewObservedRouter(resolve Resolve, key string, record Recorder) http.Handler {
+	return &handler{resolve: resolve, key: key, record: record, transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -86,13 +91,34 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
 	}
+	var observed *turn
+	var body *observedBody
+	var recorded bool
+	finish := func(outcome string) {
+		if !recorded {
+			observed.finish(r.Context(), h.record, "http", outcome)
+			recorded = true
+		}
+	}
+	if h.record != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
+		observed = &turn{start: time.Now()}
+		defer func() {
+			outcome := "error"
+			if r.Context().Err() != nil {
+				outcome = "canceled"
+			} else if body != nil && !body.eof && body.readError == nil {
+				outcome = "canceled"
+			}
+			finish(outcome)
+		}()
+	}
 	target := route.Target
 	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
 		return
 	}
 	if route.Models != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
-		if status := inspectRequest(r, route.Models); status != 0 {
+		if status := inspectRequest(r, route.Models, observed); status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
@@ -107,7 +133,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
-	if route.Models != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if (route.Models != nil || h.record != nil) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route.Models, nil)
 		return
 	}
@@ -132,11 +158,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for name, values := range auth {
 				pr.Out.Header[name] = append([]string(nil), values...)
 			}
+			if observed != nil {
+				pr.Out.Header.Del("Accept-Encoding")
+			}
 			if _, ok := pr.Out.Header["User-Agent"]; !ok {
 				pr.Out.Header["User-Agent"] = nil
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if observed != nil {
+				if response.StatusCode >= 200 && response.StatusCode < 300 {
+					body = observeBody(response, observed, func() { finish("success") })
+					response.Body = body
+				}
+			}
 			response.Header.Del("Set-Cookie")
 			response.Trailer.Del("Set-Cookie")
 			if response.StatusCode != http.StatusSwitchingProtocols {

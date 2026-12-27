@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	Metrics       Metrics                 `yaml:"metrics" json:"metrics"`
 	Server        Server                  `yaml:"server" json:"server"`
 	Subscriptions map[string]Subscription `yaml:"subscriptions" json:"subscriptions"`
 	Groups        map[string]Group        `yaml:"groups" json:"groups"`
@@ -21,6 +22,11 @@ type Server struct {
 	Host string `yaml:"host" json:"host"`
 	Port int    `yaml:"port" json:"port"`
 }
+type Metrics struct {
+	Listen          string `yaml:"listen" json:"listen"`
+	BearerTokenFile string `yaml:"bearer_token_file" json:"bearer_token_file,omitempty"`
+}
+
 type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }

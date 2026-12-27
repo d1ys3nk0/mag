@@ -14,6 +14,7 @@ import (
 	"sort"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/credential"
 )
@@ -92,6 +93,7 @@ func (m *Manager) Acquire(name, kind string) (*Subscription, error) {
 
 // Registry holds one locked client for each configured subscription.
 type Registry struct {
+	InitialUsage  map[string]provider.UsageReading
 	Subscriptions map[string]*Subscription
 	Root          string
 	cancel        context.CancelFunc
@@ -156,6 +158,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	errs := make([]error, len(names))
+	initial := make([]provider.UsageReading, len(names))
 	for i, name := range names {
 		wg.Add(1)
 		go func(i int, name string) {
@@ -167,15 +170,23 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 				errs[i] = ctx.Err()
 				return
 			}
-			if _, err := r.Subscriptions[name].Client.Status(ctx); err != nil {
+			start := time.Now()
+			status, err := r.Subscriptions[name].Client.Status(ctx)
+			if err != nil {
 				errs[i] = fmt.Errorf("validate %q: %w", name, err)
+				return
 			}
+			initial[i] = provider.UsageReading{Samples: status.Usage, Error: status.UsageErr, Finished: time.Now(), Duration: time.Since(start)}
 		}(i, name)
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		_ = r.Close()
 		return nil, err
+	}
+	r.InitialUsage = make(map[string]provider.UsageReading, len(names))
+	for i, name := range names {
+		r.InitialUsage[name] = initial[i]
 	}
 	return r, nil
 }

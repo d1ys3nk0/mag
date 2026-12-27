@@ -59,14 +59,17 @@ func (c *Client) ReadStatus(ctx context.Context) (provider.Status, error) {
 }
 
 type usageWindow struct {
-	Used    *float64 `json:"used_percent"`
-	Seconds int64    `json:"limit_window_seconds"`
-	ResetAt int64    `json:"reset_at"`
+	Used       *float64 `json:"used_percent"`
+	Seconds    *int64   `json:"limit_window_seconds"`
+	ResetAt    *int64   `json:"reset_at"`
+	ResetAfter *int64   `json:"reset_after_seconds"`
 }
 
 type rateLimits struct {
-	Primary   *usageWindow `json:"primary_window"`
-	Secondary *usageWindow `json:"secondary_window"`
+	Allowed   json.RawMessage `json:"allowed"`
+	Reached   json.RawMessage `json:"limit_reached"`
+	Primary   *usageWindow    `json:"primary_window"`
+	Secondary *usageWindow    `json:"secondary_window"`
 }
 
 func (limits rateLimits) appendWindows(out []provider.Window, name string) []provider.Window {
@@ -79,17 +82,21 @@ func (limits rateLimits) appendWindows(out []provider.Window, name string) []pro
 			continue
 		}
 		label := item.label
+		var seconds int64
+		if window.Seconds != nil {
+			seconds = *window.Seconds
+		}
 		switch {
-		case window.Seconds > 0 && window.Seconds%86400 == 0:
-			label = fmt.Sprintf("%d-day", window.Seconds/86400)
-		case window.Seconds > 0 && window.Seconds%3600 == 0:
-			label = fmt.Sprintf("%d-hour", window.Seconds/3600)
-		case window.Seconds > 0 && window.Seconds%60 == 0:
-			label = fmt.Sprintf("%d-minute", window.Seconds/60)
+		case seconds > 0 && seconds%86400 == 0:
+			label = fmt.Sprintf("%d-day", seconds/86400)
+		case seconds > 0 && seconds%3600 == 0:
+			label = fmt.Sprintf("%d-hour", seconds/3600)
+		case seconds > 0 && seconds%60 == 0:
+			label = fmt.Sprintf("%d-minute", seconds/60)
 		}
 		var reset time.Time
-		if window.ResetAt > 0 {
-			reset = time.Unix(window.ResetAt, 0).UTC()
+		if window.ResetAt != nil && *window.ResetAt > 0 {
+			reset = time.Unix(*window.ResetAt, 0).UTC()
 		}
 		out = append(out, provider.Window{Name: name + " " + label, UsedPercent: *window.Used, ResetsAt: reset})
 	}
@@ -108,36 +115,30 @@ func (c *Client) usage(ctx context.Context, state credentials) (provider.Status,
 		if ctx.Err() != nil {
 			return provider.Status{}, ctx.Err()
 		}
-		return provider.Status{}, errors.New("ChatGPT usage endpoint is unavailable")
+		return provider.Status{}, provider.UsageError{Reason: "network", Err: errors.New("ChatGPT usage endpoint is unavailable")}
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return provider.Status{}, errReauthenticate
 	}
 	if response.StatusCode != http.StatusOK {
-		return provider.Status{}, fmt.Errorf("ChatGPT usage lookup failed (HTTP %d)", response.StatusCode)
+		reason := "upstream"
+		if response.StatusCode == http.StatusTooManyRequests {
+			reason = "throttled"
+		}
+		return provider.Status{}, provider.UsageError{Reason: reason, Err: fmt.Errorf("ChatGPT usage lookup failed (HTTP %d)", response.StatusCode)}
 	}
-	var usage struct {
-		AccountID  string     `json:"account_id"`
-		Plan       string     `json:"plan_type"`
-		RateLimit  rateLimits `json:"rate_limit"`
-		Additional []struct {
-			Name      string     `json:"limit_name"`
-			RateLimit rateLimits `json:"rate_limit"`
-		} `json:"additional_rate_limits"`
-		Credits struct {
-			Unlimited bool   `json:"unlimited"`
-			Balance   string `json:"balance"`
-		} `json:"credits"`
-	}
+	var usage usagePayload
 	if err := decodeResponse(response.Body, &usage); err != nil {
-		return provider.Status{}, errors.New("invalid ChatGPT usage response")
+		return provider.Status{}, provider.UsageError{Reason: "invalid", Err: errors.New("invalid ChatGPT usage response")}
 	}
 	if usage.AccountID != "" && usage.AccountID != state.AccountID {
-		return provider.Status{}, errors.New("ChatGPT usage response does not match the profile account")
+		return provider.Status{}, provider.UsageError{Reason: "invalid", Err: errors.New("ChatGPT usage response does not match the profile account")}
 	}
-	credits := displayText(usage.Credits.Balance)
-	if usage.Credits.Unlimited {
+	var balance string
+	_ = json.Unmarshal(usage.Credits["balance"], &balance)
+	credits := displayText(balance)
+	if string(usage.Credits["unlimited"]) == "true" {
 		credits = "unlimited"
 	}
 	account := state.AccountID
@@ -153,6 +154,7 @@ func (c *Client) usage(ctx context.Context, state credentials) (provider.Status,
 		}
 		status.Windows = limit.RateLimit.appendWindows(status.Windows, name)
 	}
+	status.Usage, status.UsageErr = usage.metricSamples()
 	return status, nil
 }
 

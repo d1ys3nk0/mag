@@ -10,14 +10,37 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/d1ys3nk0/mag/internal/metrics"
 	"github.com/gorilla/websocket"
 )
 
 const deferredFrameTimeout = 5 * time.Second
 
 func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, models modelPolicy, deferred *Route) {
+	observation := &wsObservation{ctx: r.Context(), record: h.record, models: models}
+	outcome := "error"
+	connected := false
+	connect := func() {
+		if connected {
+			return
+		}
+		connected = true
+		if h.record != nil {
+			h.record(r.Context(), metrics.Event{Connection: true, Outcome: "success"})
+		}
+	}
+	defer func() {
+		if r.Context().Err() != nil {
+			outcome = "canceled"
+		}
+		observation.finish(outcome)
+		if h.record != nil && !connected {
+			h.record(r.Context(), metrics.Event{Connection: true, Outcome: outcome})
+		}
+	}()
 	var client *websocket.Conn
 	var first []byte
 	var identity frameIdentity
@@ -37,6 +60,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		if err != nil {
 			return
 		}
+		connect()
 		defer client.Close()
 		stop := context.AfterFunc(r.Context(), func() { _ = client.Close() })
 		defer stop()
@@ -52,6 +76,9 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		if kind != websocket.TextMessage || !valid || typ != "response.create" || err != nil ||
 			(identity.thread == "" && identity.session == "") || !allowsFrameModel(payload, models) {
 			closeWebSocketPolicy(client, "invalid initial response.create")
+			return
+		}
+		if !observation.start(payload) {
 			return
 		}
 		selectionHeaders := r.Header.Clone()
@@ -186,6 +213,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 	}
+	connect()
 	defer client.Close()
 	stopClose := context.AfterFunc(r.Context(), func() {
 		_ = client.Close()
@@ -226,13 +254,18 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		})
 	}
 	done := make(chan struct{})
+	var upstreamStopped atomic.Bool
 	go func() {
 		defer close(done)
 		defer client.Close()
 		for {
 			kind, payload, err := upstream.ReadMessage()
 			if err != nil {
+				upstreamStopped.Store(true)
 				return
+			}
+			if kind == websocket.TextMessage {
+				observation.observe(payload)
 			}
 			if err := client.WriteMessage(kind, payload); err != nil {
 				return
@@ -257,12 +290,15 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			}
 		}
 		kind, payload := message.kind, message.payload
-		if kind != websocket.TextMessage {
+		if kind != websocket.TextMessage && (models != nil || deferred != nil) {
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "unsupported message"), time.Now().Add(time.Second))
 			break
 		}
-		typ, ok := fieldString(payload, "type")
-		if !ok {
+		typ, ok := "", false
+		if kind == websocket.TextMessage {
+			typ, ok = fieldString(payload, "type")
+		}
+		if !ok && (models != nil || deferred != nil) {
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid message"), time.Now().Add(time.Second))
 			break
 		}
@@ -280,9 +316,16 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				break
 			}
 		}
+		if typ == "response.create" && !observation.start(payload) {
+			closeWebSocketPolicy(client, "too many pending turns")
+			break
+		}
 		if err := upstream.WriteMessage(kind, payload); err != nil {
 			break
 		}
+	}
+	if !upstreamStopped.Load() {
+		outcome = "canceled"
 	}
 	_ = upstream.Close()
 	_ = client.Close()

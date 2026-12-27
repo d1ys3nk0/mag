@@ -2,18 +2,23 @@ package cli
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/metrics"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
@@ -31,6 +36,15 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return err
 	}
 	defer listener.Close()
+	totals, err := metrics.Open(m.Root())
+	if err != nil {
+		return fmt.Errorf("open usage totals: %w", err)
+	}
+	defer func() {
+		if err := totals.Close(); err != nil {
+			fmt.Fprintln(diagnostics, "usage totals could not be persisted on shutdown")
+		}
+	}()
 	keys := clientkey.Open(m.Root())
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -38,17 +52,79 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
 	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
 		return routes.AdmitKey(keys, w, req)
-	}, proxy.NewRouter(routes.Resolve, ""))
+	}, proxy.NewObservedRouter(routes.Resolve, "", func(ctx context.Context, event metrics.Event) {
+		key := router.AuthenticatedKey(ctx)
+		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: key.OwnerID, Service: key.Service}
+		if err := totals.Record(event); err != nil {
+			reporter.persistenceFailure()
+		}
+	}))
 	control, err := keys.StartControl(admission.revoke)
 	if err != nil {
 		return fmt.Errorf("start mandatory local key control: %w", err)
 	}
 	defer control.Close()
+	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals)
+	if err != nil {
+		return err
+	}
+	defer stopMetrics()
 	gate := &requestGate{handler: admission}
 	server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
 	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
+}
+
+func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store) (func(), error) {
+	if cfg.Listen == "" {
+		if cfg.BearerTokenFile != "" {
+			return nil, errors.New("metrics bearer token file requires metrics.listen")
+		}
+		return func() {}, nil
+	}
+	host, _, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("invalid metrics listen address: %w", err)
+	}
+	var token string
+	if cfg.BearerTokenFile != "" {
+		raw, err := os.ReadFile(cfg.BearerTokenFile)
+		if err != nil {
+			return nil, errors.New("read metrics bearer token file")
+		}
+		token = strings.TrimSpace(string(raw))
+		if len(token) < 24 || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+			return nil, errors.New("metrics bearer token must contain at least 24 characters without whitespace")
+		}
+	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return nil, errors.New("non-loopback metrics listener requires metrics.bearer_token_file")
+	}
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("listen for metrics: %w", err)
+	}
+	sources := make(map[string]metrics.StatusReader, len(reg.Subscriptions))
+	for name, sub := range reg.Subscriptions {
+		sources[name] = sub.Client
+	}
+	collection, stop := metrics.StartCollection(ctx, 5*time.Minute, sources, reg.InitialUsage)
+	authorize := func(r *http.Request) bool {
+		if token == "" {
+			return true
+		}
+		values := r.Header.Values("Authorization")
+		if len(values) != 1 {
+			return false
+		}
+		scheme, received, ok := strings.Cut(values[0], " ")
+		return ok && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare([]byte(received), []byte(token)) == 1
+	}
+	server := &http.Server{Handler: metrics.Handler(store, collection, authorize), ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = server.Serve(listener) }()
+	return func() { _ = server.Close(); <-done; stop() }, nil
 }
 
 func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, stop func(), stopCredentials func()) error {
@@ -115,10 +191,11 @@ func (g *requestGate) drain(ctx context.Context) error {
 }
 
 type credentialReporter struct {
-	mu        sync.Mutex
-	out       io.Writer
-	revoke    func(string)
-	lastRetry map[string]time.Time
+	mu                     sync.Mutex
+	out                    io.Writer
+	revoke                 func(string)
+	lastRetry              map[string]time.Time
+	lastPersistenceFailure time.Time
 }
 
 func newCredentialReporter(out io.Writer, revoke func(string)) *credentialReporter {
@@ -149,5 +226,15 @@ func (r *credentialReporter) report(name string, event provider.CredentialEvent)
 		fmt.Fprintf(r.out, "subscription %s: credentials %s in %s\n", name, event.Kind, event.Delay)
 	} else {
 		fmt.Fprintf(r.out, "subscription %s: credentials %s\n", name, event.Kind)
+	}
+}
+
+func (r *credentialReporter) persistenceFailure() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if now.Sub(r.lastPersistenceFailure) >= time.Minute {
+		fmt.Fprintln(r.out, "usage totals could not be persisted")
+		r.lastPersistenceFailure = now
 	}
 }

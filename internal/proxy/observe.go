@@ -1,0 +1,316 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/d1ys3nk0/mag/internal/metrics"
+)
+
+const observationLimit = 1 << 20
+
+type Recorder func(context.Context, metrics.Event)
+
+type turn struct {
+	start   time.Time
+	first   time.Duration
+	model   string
+	usage   map[string]uint64
+	outcome string
+}
+
+type usageEnvelope struct {
+	Input        *uint64 `json:"input_tokens"`
+	Output       *uint64 `json:"output_tokens"`
+	InputDetails struct {
+		Cached *uint64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputDetails struct {
+		Reasoning *uint64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+type responseObservation struct {
+	ID     string         `json:"id"`
+	Model  string         `json:"model"`
+	Status string         `json:"status"`
+	Usage  *usageEnvelope `json:"usage"`
+}
+
+type responseEvent struct {
+	Type       string              `json:"type"`
+	Delta      string              `json:"delta"`
+	ResponseID string              `json:"response_id"`
+	Response   responseObservation `json:"response"`
+}
+
+var metricModel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$`)
+
+func (t *turn) observe(e responseEvent) bool {
+	if t.first == 0 && e.Delta != "" && (e.Type == "response.output_text.delta" ||
+		e.Type == "response.reasoning_text.delta" || e.Type == "response.reasoning_summary_text.delta" ||
+		e.Type == "response.function_call_arguments.delta" || e.Type == "response.refusal.delta") {
+		t.first = time.Since(t.start)
+	}
+	switch e.Type {
+	case "response.completed":
+		t.outcome = "success"
+	case "response.failed", "response.incomplete", "error", "response.error":
+		t.outcome = "error"
+	case "response.cancelled", "response.canceled":
+		t.outcome = "canceled"
+	default:
+		return false
+	}
+	t.response(e.Response)
+	return true
+}
+
+func (t *turn) response(r responseObservation) {
+	if t.model == "" && metricModel.MatchString(r.Model) {
+		t.model = r.Model
+	}
+	if r.Usage == nil {
+		return
+	}
+	for name, v := range map[string]*uint64{"input": r.Usage.Input, "output": r.Usage.Output, "cached_input": r.Usage.InputDetails.Cached, "reasoning": r.Usage.OutputDetails.Reasoning} {
+		if v == nil {
+			continue
+		}
+		if t.usage == nil {
+			t.usage = make(map[string]uint64)
+		}
+		t.usage[name] = *v
+	}
+}
+
+func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback string) {
+	if rec == nil {
+		return
+	}
+	if !metricModel.MatchString(t.model) {
+		t.model = "_unknown"
+	}
+	if t.outcome == "" {
+		t.outcome = fallback
+	}
+	rec(ctx, metrics.Event{Model: t.model, Transport: transport, Outcome: t.outcome,
+		Usage: t.usage, Duration: time.Since(t.start), FirstToken: t.first})
+}
+
+type observedBody struct {
+	terminal  func()
+	readError error
+	io.ReadCloser
+	turn                      *turn
+	sse                       bool
+	json                      bool
+	data                      []byte
+	line                      []byte
+	discardLine, discardEvent bool
+	eof                       bool
+}
+
+func observeBody(response *http.Response, t *turn, terminal func()) *observedBody {
+	media, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	encoded := response.Header.Get("Content-Encoding")
+	transparent := encoded == "" || strings.EqualFold(encoded, "identity")
+	return &observedBody{ReadCloser: response.Body, turn: t, terminal: terminal, sse: transparent && media == "text/event-stream",
+		json: transparent && (media == "application/json" || media == "" || strings.HasSuffix(media, "+json"))}
+}
+
+func (b *observedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if b.sse {
+		b.readSSE(p[:n])
+	} else if b.json {
+		if len(b.data)+n > observationLimit {
+			b.data, b.json = nil, false
+		} else {
+			b.data = append(b.data, p[:n]...)
+		}
+	}
+	if err == io.EOF {
+		b.eof = true
+		if !b.sse {
+			b.observeJSON()
+			if b.turn.outcome == "" {
+				b.turn.outcome = "success"
+			}
+			b.terminal()
+		}
+	} else if err != nil {
+		b.readError = err
+	}
+	return n, err
+}
+
+func (b *observedBody) readSSE(raw []byte) {
+	for len(raw) > 0 && b.turn.outcome == "" {
+		chunk, rest, newline := bytes.Cut(raw, []byte{'\n'})
+		if len(chunk)+len(b.line) > observationLimit || b.discardLine {
+			b.discardLine = true
+			b.discardEvent = true
+		} else {
+			b.line = append(b.line, chunk...)
+		}
+		if !newline {
+			return
+		}
+		if !b.discardLine {
+			b.sseLine(bytes.TrimSuffix(b.line, []byte{'\r'}))
+		}
+		b.line, b.discardLine = b.line[:0], false
+		raw = rest
+	}
+}
+
+func (b *observedBody) sseLine(line []byte) {
+	if len(line) == 0 {
+		if !b.discardEvent {
+			var event responseEvent
+			if json.Unmarshal(b.data, &event) == nil {
+				if b.turn.observe(event) {
+					b.terminal()
+				}
+			}
+		}
+		b.data, b.discardEvent = b.data[:0], false
+		return
+	}
+	name, value, _ := bytes.Cut(line, []byte{':'})
+	if string(name) != "data" || b.discardEvent {
+		return
+	}
+	value = bytes.TrimPrefix(value, []byte{' '})
+	if len(b.data)+len(value)+1 > observationLimit {
+		b.discardEvent = true
+		return
+	}
+	b.data = append(b.data, value...)
+	b.data = append(b.data, '\n')
+}
+
+func (b *observedBody) observeJSON() {
+	if !b.json {
+		return
+	}
+	var response responseObservation
+	if json.Unmarshal(b.data, &response) != nil {
+		return
+	}
+	b.turn.response(response)
+	switch response.Status {
+	case "failed", "incomplete":
+		b.turn.outcome = "error"
+	case "cancelled", "canceled":
+		b.turn.outcome = "canceled"
+	}
+}
+
+type wsTurn struct {
+	turn
+	responseID string
+}
+
+type wsObservation struct {
+	settled     [64]string
+	settledNext int
+	mu          sync.Mutex
+	ctx         context.Context
+	record      Recorder
+	models      modelPolicy
+	pending     []*wsTurn
+	ended       bool
+}
+
+func (s *wsObservation) start(payload []byte) bool {
+	if s.record == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended || len(s.pending) >= 64 {
+		return false
+	}
+	model, _ := fieldString(payload, "model")
+	if s.models == nil {
+		model = ""
+	}
+	s.pending = append(s.pending, &wsTurn{turn: turn{start: time.Now(), model: model}})
+	return true
+}
+
+func (s *wsObservation) observe(payload []byte) {
+	if s.record == nil {
+		return
+	}
+	var event responseEvent
+	if json.Unmarshal(payload, &event) != nil {
+		return
+	}
+	id := event.ResponseID
+	if id == "" {
+		id = event.Response.ID
+	}
+	if len(id) > 256 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended || (id != "" && slices.Contains(s.settled[:], id)) {
+		return
+	}
+	index := -1
+	for i, t := range s.pending {
+		if id != "" && t.responseID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 && (event.Type == "response.created" || event.Type == "error" || id == "" || event.Response.ID != "") {
+		for i, t := range s.pending {
+			if t.responseID == "" {
+				index = i
+				break
+			}
+		}
+	}
+	if index < 0 && id == "" && len(s.pending) == 1 {
+		index = 0
+	}
+	if index < 0 {
+		return
+	}
+	t := s.pending[index]
+	if event.Type == "response.created" {
+		t.responseID = id
+	}
+	if t.observe(event) {
+		if id != "" {
+			s.settled[s.settledNext] = id
+			s.settledNext = (s.settledNext + 1) % len(s.settled)
+		}
+		t.finish(s.ctx, s.record, "websocket", "error")
+		s.pending = append(s.pending[:index], s.pending[index+1:]...)
+	}
+}
+
+func (s *wsObservation) finish(outcome string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
+	for _, t := range s.pending {
+		t.finish(s.ctx, s.record, "websocket", outcome)
+	}
+	s.pending = nil
+}
