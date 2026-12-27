@@ -166,6 +166,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if route.Models != nil && r.Method == http.MethodGet && route.Path == "/v1/models" && response.StatusCode >= 200 && response.StatusCode < 300 {
+				if err := filterCatalog(response, route.Models); err != nil {
+					return err
+				}
+			}
 			if observed != nil {
 				if response.StatusCode >= 200 && response.StatusCode < 300 {
 					body = observeBody(response, observed, func() { finish("success") })
