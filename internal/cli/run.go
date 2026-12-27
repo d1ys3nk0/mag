@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -83,9 +85,19 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		}
 		return func() {}, nil
 	}
-	host, _, err := net.SplitHostPort(cfg.Listen)
-	if err != nil {
-		return nil, fmt.Errorf("invalid metrics listen address: %w", err)
+	network, address := "tcp", cfg.Listen
+	host := ""
+	if strings.HasPrefix(cfg.Listen, "unix://") {
+		network, address = "unix", strings.TrimPrefix(cfg.Listen, "unix://")
+		if !filepath.IsAbs(address) {
+			return nil, errors.New("metrics unix socket path must be absolute")
+		}
+	} else {
+		var err error
+		host, _, err = net.SplitHostPort(cfg.Listen)
+		if err != nil {
+			return nil, fmt.Errorf("invalid metrics listen address: %w", err)
+		}
 	}
 	var token string
 	if cfg.BearerTokenFile != "" {
@@ -97,10 +109,10 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		if len(token) < 24 || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
 			return nil, errors.New("metrics bearer token must contain at least 24 characters without whitespace")
 		}
-	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+	} else if ip := net.ParseIP(host); network == "unix" || ip == nil || !ip.IsLoopback() {
 		return nil, errors.New("non-loopback metrics listener requires metrics.bearer_token_file")
 	}
-	listener, err := net.Listen("tcp", cfg.Listen)
+	listener, cleanup, err := listenMetrics(network, address)
 	if err != nil {
 		return nil, fmt.Errorf("listen for metrics: %w", err)
 	}
@@ -124,7 +136,71 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = server.Serve(listener) }()
-	return func() { _ = server.Close(); <-done; stop() }, nil
+	return func() { _ = server.Close(); <-done; stop(); cleanup() }, nil
+}
+
+func listenMetrics(network, address string) (net.Listener, func(), error) {
+	if network == "tcp" {
+		l, err := net.Listen(network, address)
+		return l, func() {}, err
+	}
+	dir, err := os.Lstat(filepath.Dir(address))
+	if err != nil {
+		return nil, nil, err
+	}
+	stat, ok := dir.Sys().(*syscall.Stat_t)
+	if !ok || !dir.IsDir() || dir.Mode().Perm() != 0700 || stat.Uid != uint32(os.Geteuid()) {
+		return nil, nil, errors.New("metrics socket directory must be owned by the service user and mode 0700")
+	}
+	lockPath := address + ".lock"
+	if info, err := os.Lstat(lockPath); err == nil && !info.Mode().IsRegular() {
+		return nil, nil, errors.New("invalid metrics socket lock")
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = lock.Close() }
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		cleanup()
+		return nil, nil, errors.New("metrics socket already in use")
+	}
+	if info, e := os.Lstat(address); e == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			cleanup()
+			return nil, nil, errors.New("metrics socket path is not a socket")
+		}
+		conn, dialErr := net.DialTimeout("unix", address, time.Second)
+		if dialErr == nil {
+			_ = conn.Close()
+			cleanup()
+			return nil, nil, errors.New("metrics socket already in use")
+		}
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+			cleanup()
+			return nil, nil, fmt.Errorf("probe metrics socket: %w", dialErr)
+		}
+		if err = os.Remove(address); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+	} else if !os.IsNotExist(e) {
+		cleanup()
+		return nil, nil, e
+	}
+	listener, err := net.Listen("unix", address)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err = os.Chmod(address, 0600); err != nil {
+		_ = listener.Close()
+		cleanup()
+		return nil, nil, err
+	}
+	return listener, cleanup, nil
 }
 
 func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, stop func(), stopCredentials func()) error {

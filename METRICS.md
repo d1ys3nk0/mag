@@ -27,3 +27,13 @@ Each key series carries `key_id`, `key_alias`, `owner_id` and `identity` (`direc
 MAG seeds the cache from subscription startup validation and refreshes it at five-minute intervals. Each configured subscription has one worker regardless of group membership. The worker uses the subscription's existing provider and proxy settings. Scrapes read cached results. A failed poll retains the last valid snapshot and updates that alias's collection diagnostics.
 
 The `chatgpt_*` metric names match the legacy usage exporter, with a `subscription` label. They cover plan, rate limits and reset windows (main, code review and additional limits), model availability, credits, reset credits and spend controls. Absent upstream fields are omitted. Use `chatgpt_usage_scrape_success`, `chatgpt_usage_scrape_duration_seconds`, `chatgpt_usage_last_success_timestamp_seconds` and `chatgpt_usage_scrape_errors_total` to distinguish fresh observations from stale data. Collection never exports subscription account IDs, user emails or credentials.
+
+For a private Unix socket, precreate a directory owned by the MAG user with mode `0700` and configure an absolute socket path and token file:
+
+```yaml
+metrics:
+  listen: "unix:///run/mag-metrics/mag.sock"
+  bearer_token_file: /run/secrets/mag-metrics-token
+```
+
+MAG creates the socket with mode `0600`; a local `systemd-socket-proxyd` running as the same user can reach it. A bearer token remains mandatory. MAG holds a lock beside the socket while running, refuses active sockets and non-socket files, and removes a stale socket only after a refused connection. Preserve the private directory across restarts. Do not publish the proxy or metrics endpoint publicly.

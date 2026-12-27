@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/metrics"
 	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -71,5 +76,99 @@ func TestServeErrorCancelsServerWork(t *testing.T) {
 	case <-stopped:
 	default:
 		t.Fatal("server work not canceled")
+	}
+}
+
+func TestMetricsUnixSocketRequiresTokenAndServesPrivately(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "metrics.sock")
+	tokenPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenPath, []byte("012345678901234567890123"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &subscription.Registry{}
+	store, err := metrics.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := config.Metrics{Listen: "unix://" + path}
+	if stop, err := serveMetrics(context.Background(), cfg, reg, store); err == nil {
+		stop()
+		t.Fatal("missing token accepted")
+	}
+	cfg.BearerTokenFile = tokenPath
+	stop, err := serveMetrics(context.Background(), cfg, reg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("socket permissions: %v %v", info, err)
+	}
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}}
+	req, _ := http.NewRequest("GET", "http://unix/metrics", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status: %d", resp.StatusCode)
+	}
+	req.Header.Set("Authorization", "Bearer 012345678901234567890123")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated status: %d", resp.StatusCode)
+	}
+	if duplicate, err := serveMetrics(context.Background(), cfg, reg, store); err == nil {
+		duplicate()
+		t.Fatal("active socket replaced")
+	}
+}
+
+func TestMetricsUnixSocketRecoversStaleAndPreservesFiles(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "metrics.sock")
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, cleanup, err := listenMetrics("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	cleanup()
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if l, cleanup, err := listenMetrics("unix", path); err == nil {
+		l.Close()
+		cleanup()
+		t.Fatal("regular file replaced")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != "keep" {
+		t.Fatalf("file changed: %q, %v", b, err)
 	}
 }
