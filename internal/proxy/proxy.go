@@ -92,6 +92,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
 	}
+	if route.LiteLLMCompat && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "mag: LiteLLM compatibility is HTTP-only", http.StatusBadRequest)
+		return
+	}
 	var observed *turn
 	var body *observedBody
 	var recorded bool
@@ -118,13 +122,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
 		return
 	}
-	if route.Models != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
-		if status := inspectRequest(r, route.Models, observed); status != 0 {
+	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
+	if (route.Models != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
+		if status := inspectRequest(r, route.Models, observed, compat); status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
 	}
-	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
 	compatStreamRequested := false
 	if compat {
 		var status int
@@ -219,6 +223,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			notifyUnavailable(source)
+			if compat {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `{"error":{"message":"Upstream request failed","type":"adapter_error"}}`)
+				return
+			}
 			var timeout net.Error
 			if errors.As(err, &timeout) && timeout.Timeout() {
 				http.Error(w, "mag: upstream timeout", http.StatusGatewayTimeout)

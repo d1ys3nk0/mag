@@ -51,7 +51,7 @@ groups:
 
 `models` must contain exactly one of `only` and `deny`. The two rules are mutually exclusive. Omitting `models` allows all models. Literals match the entire model name exactly. Regex entries use Go RE2 syntax and also match the entire name, so `o[0-9]+` matches `o12` and does not match `prefix-o12`. Empty entries, duplicates, invalid expressions and expressions that match an empty string are rejected, with universal patterns such as `.*` permitted. Model restrictions filter model discovery and inspect inference requests, rejecting a disallowed model. Malformed or unsupported restricted catalogs fail closed. Restricted WebSocket sessions close with code 1008 for invalid, unsupported or disallowed messages, and oversized messages close with code 1009.
 
-For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. MAG normalizes supported adapter inputs, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client request. This mode applies only to HTTP Responses; other groups retain direct forwarding. Validate the integration and cancellation behavior before retiring an existing adapter.
+For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. MAG normalizes supported adapter inputs, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client request. This mode applies only to HTTP Responses and rejects WebSocket upgrades; other groups retain direct forwarding. Validate the integration and cancellation behavior before retiring an existing adapter.
 
 ## Commands and migration
 

@@ -2,9 +2,13 @@ package proxy_test
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
+
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/klauspost/compress/zstd"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -138,5 +142,86 @@ func TestLiteLLMStreamDeliversBeforeUpstreamCompletes(t *testing.T) {
 	line, err := bufio.NewReader(resp.Body).ReadString('\n')
 	if err != nil || !strings.Contains(line, "hello") {
 		t.Fatalf("line %q: %v", line, err)
+	}
+}
+
+func TestLiteLLMCompressedRequest(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.Header.Get("Content-Encoding") != "" || json.NewDecoder(r.Body).Decode(&body) != nil || body["stream"] != true {
+			t.Error("request was not normalized")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Models: allowedModel("m"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, ""))
+	defer server.Close()
+	for _, encoding := range []string{"gzip", "zstd"} {
+		t.Run(encoding, func(t *testing.T) {
+			var b bytes.Buffer
+			var w io.WriteCloser
+			if encoding == "gzip" {
+				w = gzip.NewWriter(&b)
+			} else {
+				w, _ = zstd.NewWriter(&b)
+			}
+			w.Write([]byte(`{"model":"m","input":"hello"}`))
+			w.Close()
+			req, _ := http.NewRequest("POST", server.URL, &b)
+			req.Header.Set("Content-Encoding", encoding)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestLiteLLMInvalidStreamReturnsJSON(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {}\n\n")
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, ""))
+	defer server.Close()
+	resp, err := http.Post(server.URL, "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	if resp.StatusCode != 502 || json.NewDecoder(resp.Body).Decode(&body) != nil || body["error"] == nil {
+		t.Fatalf("expected structured 502, got %d", resp.StatusCode)
+	}
+}
+
+func TestLiteLLMRejectsWebSocketBeforeSelection(t *testing.T) {
+	selected := false
+	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: &url.URL{Scheme: "http", Host: "localhost"}, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { selected = true; return nil, 0 }}, 0
+	}, ""))
+	defer server.Close()
+	req, _ := http.NewRequest("GET", server.URL, nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || selected {
+		t.Fatalf("status %d selected %v", resp.StatusCode, selected)
 	}
 }

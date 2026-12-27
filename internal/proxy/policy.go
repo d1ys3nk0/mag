@@ -16,7 +16,7 @@ const maxPayload = 64 << 20
 
 type modelPolicy interface{ Allows(string) bool }
 
-func inspectRequest(r *http.Request, policy modelPolicy, observed *turn) int {
+func inspectRequest(r *http.Request, policy modelPolicy, observed *turn, decode bool) int {
 	enc := r.Header.Values("Content-Encoding")
 	if len(enc) > 1 {
 		return http.StatusUnsupportedMediaType
@@ -64,14 +64,18 @@ func inspectRequest(r *http.Request, policy modelPolicy, observed *turn) int {
 		return http.StatusRequestEntityTooLarge
 	}
 	model, ok := fieldString(decoded, "model")
-	if !ok || model == "" {
+	if policy != nil && (!ok || model == "") {
 		return http.StatusBadRequest
 	}
-	if !policy.Allows(model) {
+	if policy != nil && !policy.Allows(model) {
 		return http.StatusForbidden
 	}
 	if observed != nil {
 		observed.model = model
+	}
+	if decode {
+		raw = decoded
+		r.Header.Del("Content-Encoding")
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	r.ContentLength = int64(len(raw))
