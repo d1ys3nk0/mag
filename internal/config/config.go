@@ -31,6 +31,7 @@ type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }
 type Group struct {
+	LiteLLMCompat bool                `yaml:"litellm_compat" json:"litellm_compat,omitempty"`
 	Subscriptions []string            `yaml:"subscriptions" json:"subscriptions"`
 	Strategy      string              `yaml:"strategy" json:"strategy"`
 	Models        *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`

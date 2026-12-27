@@ -43,6 +43,7 @@ func New(source Source, key string) http.Handler {
 type Route struct {
 	// DeferredWebSocket permits canonical first-frame identity for a pooled upgrade.
 	DeferredWebSocket bool
+	LiteLLMCompat     bool
 	Path              string
 	Target            *url.URL
 	Models            interface{ Allows(string) bool }
@@ -123,6 +124,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
+	compatStreamRequested := false
+	if compat {
+		var status int
+		compatStreamRequested, status = normalizeLiteLLM(r)
+		if status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+	}
 	if route.DeferredWebSocket && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 		len(r.Header.Values("Thread-Id")) == 0 && len(r.Header.Values("Session-Id")) == 0 {
 		h.restrictedWebSocket(w, r, target, nil, nil, 0, route.Models, &route)
@@ -166,6 +177,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if compat {
+				if err := prepareCompatStream(response); err != nil {
+					return err
+				}
+			}
 			if route.Models != nil && r.Method == http.MethodGet && route.Path == "/v1/models" && response.StatusCode >= 200 && response.StatusCode < 300 {
 				if err := filterCatalog(response, route.Models); err != nil {
 					return err
@@ -175,6 +191,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if response.StatusCode >= 200 && response.StatusCode < 300 {
 					body = observeBody(response, observed, func() { finish("success") })
 					response.Body = body
+				}
+			}
+			if compat {
+				if err := compatResponse(response, compatStreamRequested, []string{strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), strings.TrimPrefix(auth.Get("Authorization"), "Bearer ")}); err != nil {
+					return err
 				}
 			}
 			response.Header.Del("Set-Cookie")
