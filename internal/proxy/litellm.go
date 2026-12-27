@@ -134,11 +134,52 @@ func prepareCompatStream(resp *http.Response) error {
 		return nil
 	}
 	reader := bufio.NewReader(resp.Body)
-	prefix, err := reader.Peek(5)
-	if err != nil || (!bytes.Equal(prefix, []byte("data:")) && !bytes.Equal(prefix, []byte("event"))) {
-		return errors.New("upstream did not return an event stream")
+	var prefix bytes.Buffer
+	read := func() (byte, error) {
+		if prefix.Len() == 4096 {
+			return 0, errors.New("stream prelude too long")
+		}
+		b, err := reader.ReadByte()
+		if err == nil {
+			_ = prefix.WriteByte(b)
+		}
+		return b, err
 	}
-	resp.Body = &bufferedResponseBody{Reader: reader, Closer: resp.Body}
+	valid := false
+	for !valid {
+		b, err := read()
+		if err != nil {
+			return errors.New("upstream did not return an event stream")
+		}
+		switch b {
+		case '\n':
+			continue
+		case '\r':
+			if b, err = read(); err != nil || b != '\n' {
+				return errors.New("upstream did not return an event stream")
+			}
+		case ':':
+			for b != '\n' {
+				if b, err = read(); err != nil {
+					return errors.New("upstream did not return an event stream")
+				}
+			}
+		case 'd', 'e':
+			expected := "ata:"
+			if b == 'e' {
+				expected = "vent:"
+			}
+			for i := range len(expected) {
+				if b, err = read(); err != nil || b != expected[i] {
+					return errors.New("upstream did not return an event stream")
+				}
+			}
+			valid = true
+		default:
+			return errors.New("upstream did not return an event stream")
+		}
+	}
+	resp.Body = &bufferedResponseBody{Reader: io.MultiReader(bytes.NewReader(prefix.Bytes()), reader), Closer: resp.Body}
 	resp.Header.Set("Content-Type", "text/event-stream")
 	return nil
 }

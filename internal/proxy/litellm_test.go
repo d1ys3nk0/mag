@@ -225,3 +225,82 @@ func TestLiteLLMRejectsWebSocketBeforeSelection(t *testing.T) {
 		t.Fatalf("status %d selected %v", resp.StatusCode, selected)
 	}
 }
+
+func TestLiteLLMHeaderlessStreamPrelude(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime, prefix string
+		want               int
+	}{
+		{"bare", "", "", 200},
+		{"blank", "", "\n\r\n", 200},
+		{"comment", "", ": keepalive\n\n", 200},
+		{"event", "", ": keepalive\r\nevent: response.completed\n", 200},
+		{"wrong type", "text/plain", "", 502},
+		{"explicit stream", "text/event-stream", ": keepalive\n\n", 200},
+		{"invalid prelude", "", "not an event\n", 502},
+		{"invalid field", "", "eventually: value\n", 502},
+		{"boundary prelude", "", ":" + strings.Repeat("x", 4089) + "\n", 200},
+		{"oversized prelude", "", ":" + strings.Repeat("x", 4096) + "\n", 502},
+		{"invalid line ending", "", "\rX", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.mime == "" {
+					w.Header()["Content-Type"] = nil
+				} else {
+					w.Header().Set("Content-Type", tc.mime)
+				}
+				_, _ = io.WriteString(w, tc.prefix+"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture\",\"status\":\"completed\",\"output\":[]}}\n\n")
+			}))
+			defer upstream.Close()
+			target, _ := url.Parse(upstream.URL)
+			front := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
+				return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+					Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+			}, ""))
+			defer front.Close()
+			response, err := http.Post(front.URL, "application/json", strings.NewReader(`{"model":"m","input":"hello"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != tc.want {
+				t.Fatalf("status %d, want %d", response.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+func TestLiteLLMHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil
+		_, _ = io.WriteString(w, ": keepalive\n\ndata: {"+`"type":"response.output_text.delta","delta":"hello"`+"}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer func() { close(release); upstream.Close() }()
+	target, _ := url.Parse(upstream.URL)
+	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, ""))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", server.URL, strings.NewReader(`{"model":"m","stream":true}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadString('\n')
+		if resp.StatusCode != http.StatusOK || err != nil {
+			t.Fatalf("status %d line %q: %v", resp.StatusCode, line, err)
+		}
+		if strings.Contains(line, "hello") {
+			break
+		}
+	}
+}
