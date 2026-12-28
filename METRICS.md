@@ -39,3 +39,37 @@ metrics:
 ```
 
 MAG creates the socket with mode `0600`; a local `systemd-socket-proxyd` running as the same user can reach it. A bearer token remains mandatory. MAG holds a lock beside the socket while running, refuses active sockets and non-socket files, and removes a stale socket only after a refused connection. Preserve the private directory across restarts. Do not publish the proxy or metrics endpoint publicly.
+
+## Session history and Grafana
+
+Session history is optional. Add a `monitoring` block with `admin_token_env` or `admin_token_file` and configure `metrics.listen` to enable it. `monitoring.retention_days` defaults to `0`, which retains history indefinitely. The admin token must contain at least 24 characters without whitespace, must not start with `mag_` and must differ from the Prometheus bearer token when one is configured. Supply each secret from a protected environment or file, and restart MAG after rotation. The admin endpoints share the metrics listener; keep it on a private network or a protected tunnel. Neither token is a substitute for network isolation or TLS on an untrusted network.
+
+MAG stores session metadata and usage in `usage-sessions.sqlite` under `MAG_HOME`. Retention is based on the last activity of a session, so active sessions are retained. The database and its backups contain sensitive operational metadata; restrict access and back up the state with MAG stopped. Session titles and other metadata can be sensitive even though the history is intended for operational use.
+
+The dashboards in `examples/grafana` use a Prometheus data source and the [Grafana Infinity data source](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/). Import the JSON into an admin-only folder and select the corresponding data sources. Install Infinity on the Grafana server and configure it with the private MAG metrics listener as the base URL and its separate admin bearer token. Infinity's backend sends the token to MAG; do not put the token in the dashboard, URL, or a committed provisioning file. For example, inject the token into Grafana's process environment from a secret manager and use the following data source provisioning configuration:
+
+```yaml
+---
+
+apiVersion: 1
+datasources:
+  - name: MAG admin
+    uid: mag-admin
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    jsonData:
+      url: https://mag-private.example:9090
+      auth_method: bearerToken
+      allowedHosts:
+        - https://mag-private.example:9090
+    secureJsonData:
+      bearerToken: ${MAG_ADMIN_TOKEN}
+```
+
+The URL above requires a private TLS terminator or tunnel: MAG's listener itself serves HTTP. Provision a separate Prometheus data source with its own scrape credentials. See [Infinity configuration](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/configure/) and [Grafana provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/) for the supported settings and secret interpolation. Restrict the secret injection, Grafana database, provisioning files and backups to administrators. The Infinity allowed-host list limits destinations; it does not authorize users.
+
+Grafana folder permissions protect the dashboard, but are not a data-source security boundary. In Grafana Enterprise or Cloud, restrict the MAG admin data source's query permission to administrators and verify effective access. Grafana OSS does not provide equivalent data source permissions: use a separate Grafana organization containing only trusted administrators, or a separate Grafana instance, with no non-admin users or service accounts able to query the data source. Do not rely on hiding the dashboard or on Viewer roles. See [data source permissions](https://grafana.com/docs/grafana/latest/administration/data-source-management/data-source-permissions/) and [dashboard permissions](https://grafana.com/docs/grafana/latest/administration/user-management/manage-dashboard-permissions/). Test access with a non-admin account before connecting real data.
+
+The overview uses key metrics directly. Unattributed counts cover forwarded generation without a usable chat ID, excluding warmups and compact requests. Unattributed requests and tokens are already part of key totals; display them separately, not as additional traffic. Provider cached input and reasoning are subsets of input and output. Missing usage is a count, not zero token usage. Query a single MAG instance or account for Prometheus replica labels when aggregating.
+
+The sessions dashboard filters by key ID, group, model and Grafana's time range. It retrieves 50 sessions at a time; change the offset to inspect further pages. Select a session ID for its detail. The model-usage field contains a per-model breakdown. The warning and high thresholds default to 10,000 and 20,000 tokens and can be changed in the dashboard. The high-threshold share uses diagnosed sessions as its denominator; partial, continuation and unknown-start sessions are reported separately. Component values are estimates, not provider billing: service context is base, developer and tools, and MCP is a subset of tools. Initial input and usage are provider-reported when available; missing data is not zero.
