@@ -9,6 +9,7 @@ import (
 	"regexp"
 
 	"github.com/d1ys3nk0/mag/internal/policy"
+	"github.com/d1ys3nk0/mag/internal/secret"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -16,6 +17,7 @@ type Config struct {
 	Metrics       Metrics                 `yaml:"metrics" json:"metrics"`
 	Server        Server                  `yaml:"server" json:"server"`
 	Subscriptions map[string]Subscription `yaml:"subscriptions" json:"subscriptions"`
+	Upstreams     map[string]Upstream     `yaml:"upstreams" json:"upstreams,omitempty"`
 	Groups        map[string]Group        `yaml:"groups" json:"groups"`
 }
 type Server struct {
@@ -24,6 +26,7 @@ type Server struct {
 }
 type Metrics struct {
 	Listen          string `yaml:"listen" json:"listen"`
+	BearerTokenEnv  string `yaml:"bearer_token_env" json:"bearer_token_env,omitempty"`
 	BearerTokenFile string `yaml:"bearer_token_file" json:"bearer_token_file,omitempty"`
 }
 
@@ -33,6 +36,7 @@ type Subscription struct {
 type Group struct {
 	LiteLLMCompat bool                `yaml:"litellm_compat" json:"litellm_compat,omitempty"`
 	Subscriptions []string            `yaml:"subscriptions" json:"subscriptions"`
+	Upstreams     []string            `yaml:"upstreams" json:"upstreams,omitempty"`
 	Strategy      string              `yaml:"strategy" json:"strategy"`
 	Models        *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
 }
@@ -105,8 +109,14 @@ func Load(path string) (*Config, error) {
 	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
 		return nil, fmt.Errorf("server requires a host and valid port")
 	}
-	if len(c.Subscriptions) == 0 || len(c.Groups) == 0 {
-		return nil, fmt.Errorf("subscriptions and groups must not be empty")
+	if err := validateSecretReferences(&root); err != nil {
+		return nil, err
+	}
+	if err := secret.Validate(c.Metrics.BearerTokenEnv, c.Metrics.BearerTokenFile); err != nil {
+		return nil, fmt.Errorf("metrics bearer token: %w", err)
+	}
+	if len(c.Groups) == 0 {
+		return nil, fmt.Errorf("groups must not be empty")
 	}
 	for name, sub := range c.Subscriptions {
 		if !subscriptionName.MatchString(name) {
@@ -116,6 +126,17 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("subscription %q: unsupported provider %q", name, sub.Provider)
 		}
 	}
+	for name, upstream := range c.Upstreams {
+		if !subscriptionName.MatchString(name) {
+			return nil, fmt.Errorf("invalid upstream name %q", name)
+		}
+		if _, exists := c.Subscriptions[name]; exists {
+			return nil, fmt.Errorf("upstream %q conflicts with a subscription of the same name", name)
+		}
+		if err := upstream.validate(); err != nil {
+			return nil, fmt.Errorf("upstream %q: %w", name, err)
+		}
+	}
 	for name, group := range c.Groups {
 		if !groupName.MatchString(name) {
 			return nil, fmt.Errorf("invalid group name %q", name)
@@ -123,8 +144,8 @@ func Load(path string) (*Config, error) {
 		if group.Strategy != "round-robin" {
 			return nil, fmt.Errorf("group %q: strategy must be round-robin", name)
 		}
-		if len(group.Subscriptions) == 0 {
-			return nil, fmt.Errorf("group %q: subscriptions must not be empty", name)
+		if len(group.Subscriptions) == 0 && len(group.Upstreams) == 0 {
+			return nil, fmt.Errorf("group %q: at least one subscription or upstream is required", name)
 		}
 		seen := map[string]bool{}
 		provider := ""
@@ -141,6 +162,9 @@ func Load(path string) (*Config, error) {
 				return nil, fmt.Errorf("group %q: providers must match", name)
 			}
 			provider = sub.Provider
+		}
+		if err := group.validateUpstreams(c.Upstreams); err != nil {
+			return nil, fmt.Errorf("group %q: %w", name, err)
 		}
 	}
 	return c, nil
