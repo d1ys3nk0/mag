@@ -159,7 +159,8 @@ func (g Group) validateUpstreams(upstreams map[string]Upstream) error {
 func validateSecretReferences(root *yaml.Node) error {
 	var refs struct {
 		Metrics struct {
-			Env yaml.Node `yaml:"bearer_token_env"`
+			Env  yaml.Node `yaml:"bearer_token_env"`
+			File yaml.Node `yaml:"bearer_token_file"`
 		} `yaml:"metrics"`
 		Upstreams map[string]struct {
 			Env  yaml.Node `yaml:"api_key_env"`
@@ -170,6 +171,9 @@ func validateSecretReferences(root *yaml.Node) error {
 		return fmt.Errorf("config secret references: %w", err)
 	}
 	if err := validateReference(refs.Metrics.Env, "bearer_token_env"); err != nil {
+		return fmt.Errorf("metrics: %w", err)
+	}
+	if err := validateReference(refs.Metrics.File, "bearer_token_file"); err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
 	for name, sources := range refs.Upstreams {
@@ -190,7 +194,7 @@ func validateReference(node yaml.Node, field string) error {
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
 		node = *node.Alias
 	}
-	if node.Tag != "!!str" || strings.TrimSpace(node.Value) == "" {
+	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || strings.TrimSpace(node.Value) == "" {
 		return fmt.Errorf("%s must be a nonempty string", field)
 	}
 	return nil

@@ -94,6 +94,9 @@ func Load(path string) (*Config, error) {
 			}
 		}
 	}
+	if err := validateSecretReferences(&root); err != nil {
+		return nil, err
+	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if err := d.Decode(c); err != nil {
@@ -108,9 +111,6 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
 		return nil, fmt.Errorf("server requires a host and valid port")
-	}
-	if err := validateSecretReferences(&root); err != nil {
-		return nil, err
 	}
 	if err := secret.Validate(c.Metrics.BearerTokenEnv, c.Metrics.BearerTokenFile); err != nil {
 		return nil, fmt.Errorf("metrics bearer token: %w", err)

@@ -239,3 +239,49 @@ groups:
 		})
 	}
 }
+
+func TestMetricsSecretFileReferenceMustBeNonemptyString(t *testing.T) {
+	const document = `
+---
+
+subscriptions:
+  work: {provider: chatgpt}
+groups:
+  codex: {subscriptions: [work], strategy: round-robin}
+metrics:
+  listen: 127.0.0.1:9090
+`
+	for _, tc := range []struct {
+		name      string
+		field     string
+		wantError bool
+	}{
+		{name: "omitted"},
+		{name: "file", field: "/run/secrets/metrics"},
+		{name: "empty", field: "''", wantError: true},
+		{name: "blank", field: "'  '", wantError: true},
+		{name: "null", field: "null", wantError: true},
+		{name: "number", field: "35871189", wantError: true},
+		{name: "list", field: "[fixture-sensitive-value]", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := document
+			if tc.field != "" {
+				data += "  bearer_token_file: " + tc.field + "\n"
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "bearer_token_file") ||
+					strings.Contains(err.Error(), "fixture-sensitive-value") || strings.Contains(err.Error(), "35871189") {
+					t.Fatal("invalid secret reference was accepted, disclosed, or rejected without naming the field")
+				}
+			} else if err != nil || cfg.Metrics.BearerTokenFile != tc.field {
+				t.Fatalf("valid optional reference was rejected: %v", err)
+			}
+		})
+	}
+}
