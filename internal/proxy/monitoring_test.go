@@ -130,3 +130,33 @@ func TestMonitoringWebSocketWarmupAndModelChange(t *testing.T) {
 		t.Fatalf("broken continuation observation: %+v %+v", first, second)
 	}
 }
+
+func TestMonitoringPreservesLiteLLMChatAttributionBeforeNormalization(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || bytes.Contains(body, []byte("client_metadata")) {
+			t.Error("adapter forwarded private client metadata")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":31,\"output_tokens\":2}}}\n\n")
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	events := make(chan metrics.Event, 2)
+	handler := proxy.NewMonitoredRouter(func(_, _ string) (proxy.Route, int) {
+		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+			Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+	}, func(_ context.Context, e metrics.Event) { events <- e })
+	result := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/litellm/v1/responses", strings.NewReader(
+		`{"model":"m","input":"hello","client_metadata":{"thread_id":"fixture","thread_title":"Adapter chat"}}`))
+	handler.ServeHTTP(result, request)
+	if result.Code != http.StatusOK || len(events) != 1 {
+		t.Fatalf("unexpected status/observation count: %d / %d", result.Code, len(events))
+	}
+	event := <-events
+	if event.Session == nil || event.Session.ChatID != "thread:fixture" || event.Session.Title != "Adapter chat" ||
+		event.Session.Context != nil || event.Usage["input"] != 31 {
+		t.Fatalf("wrong adapter observation: %+v", event)
+	}
+}

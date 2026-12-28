@@ -112,14 +112,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var observed *turn
 	var body *observedBody
-	var recorded bool
+	var recorded, monitorForwarded bool
 	var capture *capturedRequest
 	var session sessionObservation
 	finish := func(outcome string) {
 		if !recorded {
-			if capture != nil {
+			if monitorForwarded {
 				metadata := session.parse(capture.payload())
-				if !metadata.warmup {
+				if route.LiteLLMCompat || !metadata.warmup {
 					observed.session = &metadata.Session
 				}
 			}
@@ -162,6 +162,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	compatStreamRequested := false
 	if compat {
+		if h.monitor && observed != nil {
+			// The adapter removes client_metadata from the forwarded payload.
+			capture = captureRequest(r)
+		}
 		var status int
 		compatStreamRequested, status = normalizeLiteLLM(r)
 		if status != 0 {
@@ -209,7 +213,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.monitor && observed != nil && route.Path == "/v1/responses" {
 		session = observeSession(r)
-		capture = captureRequest(r)
+		if capture == nil {
+			capture = captureRequest(r)
+		}
+		monitorForwarded = true
 	}
 	var upgraded *upgradeBody
 	p := &httputil.ReverseProxy{
