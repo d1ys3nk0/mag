@@ -46,6 +46,34 @@ Session history is optional. Add a `monitoring` block with `admin_token_env` or 
 
 MAG stores session metadata and usage in `usage-sessions.sqlite` under `MAG_HOME`. Retention is based on the last activity of a session, so active sessions are retained. `mag_session_persistence_errors_total` counts write or pruning failures for the current process. `mag_session_scrape_success` is 1 when the SQLite snapshot can be read and 0 on failure; other metrics remain available. The database and its backups contain sensitive operational metadata; restrict access and back up the state with MAG stopped. Session titles and other metadata can be sensitive even though the history is intended for operational use.
 
+### Admin HTTP API
+
+Use the bearer token configured in `monitoring` on the private metrics listener.
+
+| Request | Result |
+| --- | --- |
+| `GET /admin/sessions` | List retained sessions and the total matching count. Filters are `key_id`, `group`, `model`, `search`, `since` and `until`. |
+| `GET /admin/sessions/{id}` | Read one retained session, including per-model usage and diagnostic completeness. Use the opaque ID returned by the list. |
+| `GET /admin/session-summary` | Summarize context diagnostics by key. Supports `key_id`, `group`, `model`, `since`, `until` and a token `threshold` (default 20,000). |
+
+Time filters apply to the first observed generation of each session. Supply
+RFC 3339 timestamps or Unix milliseconds. The lower bound is inclusive and
+the upper bound is exclusive. For the list, set `limit` (1–200, default 50),
+`offset` (default 0), `sort` (`last_activity`, `started`, `title`, `key_id`,
+`first_input` or `total_tokens`) and `desc` (default true). Search matches the
+session title.
+
+MAG associates a chat with its authenticated key, URL group and client thread
+ID, falling back to the client session ID when the thread ID is absent. Send a
+stable thread ID for each distinct chat. MAG accepts an explicit title through
+`X-Mag-Session-Title` or `client_metadata.thread_title`; otherwise it displays a
+timestamp and part of the opaque ID. The local title header is removed before
+forwarding. The history contains usage, numerical context estimates and
+metadata. It discards request and response text and raw chat IDs. Retention
+removes session detail and leaves lifetime Prometheus counters intact.
+
+### Grafana setup
+
 The dashboards in `examples/grafana` use a Prometheus data source and the [Grafana Infinity data source](https://grafana.com/docs/plugins/yesoreyeram-infinity-datasource/latest/). Import the JSON into an admin-only folder and select the corresponding data sources. Install Infinity on the Grafana server and configure its allowed host and separate admin bearer token. Set the dashboard’s Private MAG URL to the private metrics listener or its TLS terminator, without a trailing slash. Infinity's backend sends the token to MAG; do not put the token in the dashboard, URL, or a committed provisioning file. For example, inject the token into Grafana's process environment from a secret manager and use the following data source provisioning configuration:
 
 ```yaml

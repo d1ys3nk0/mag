@@ -184,7 +184,7 @@ docker compose logs -f
 
 The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership.
 
-To deploy with environment inputs, inject the upstream and metrics variables referenced by your configuration into the Compose process before starting it. The example forwards `MAG_UPSTREAM_PRIMARY_KEY`, `MAG_UPSTREAM_SECONDARY_KEY` and `MAG_METRICS_TOKEN`. Add any other configured variable names to the service's `environment` list. For a one-time ChatGPT import, inject `MAG_CHATGPT_AUTH` into the Compose process and run:
+To deploy with environment inputs, inject the upstream and metrics variables referenced by your configuration into the Compose process before starting it. The example forwards `MAG_UPSTREAM_PRIMARY_KEY`, `MAG_UPSTREAM_SECONDARY_KEY`, `MAG_METRICS_TOKEN` and `MAG_MONITORING_ADMIN_TOKEN`. Add any other configured variable names to the service's `environment` list. For a one-time ChatGPT import, inject `MAG_CHATGPT_AUTH` into the Compose process and run:
 
 ```sh
 docker compose run --rm -e MAG_CHATGPT_AUTH mag auth main --env MAG_CHATGPT_AUTH
