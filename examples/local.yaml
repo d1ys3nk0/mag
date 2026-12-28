@@ -1,0 +1,21 @@
+---
+
+server:
+  host: 127.0.0.1
+  port: 8080
+upstreams:
+  inference:
+    provider: openai-compatible
+    base_url: http://127.0.0.1:8081/v1
+    unauthenticated: true
+    wire_api: responses
+    models:
+      local-instruct:
+        display_name: Local Instruct
+        context_window: 8192
+        input_modalities: [text]
+        tools: true
+groups:
+  codex:
+    upstreams: [inference]
+    strategy: round-robin

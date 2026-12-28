@@ -1,6 +1,6 @@
 # Model Access Gateway
 
-MAG exposes local OpenAI-compatible endpoints backed by named ChatGPT subscriptions. It manages sign-in, token refresh, subscription selection and conversation affinity. Codex controls the model, reasoning, tools, history and retries. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
+MAG exposes OpenAI-compatible endpoints backed by named ChatGPT subscriptions and self-hosted Responses API servers. It manages sign-in, token refresh, subscription selection and conversation affinity for ChatGPT. Codex controls the model, reasoning, tools, history and retries. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
 
 ## Configure and run
 
@@ -20,7 +20,7 @@ Store the generated key secret for the Codex provider and use the explicit `/def
 
 The example listens on `0.0.0.0` for container use. Change `server.host` to `127.0.0.1` for a native installation unless network access is intended. MAG selects the configuration from `--config PATH`, then `MAG_CONFIG`, then `./config.yaml`. `validate` checks the file offline without opening the credential store.
 
-The configuration declares subscriptions and groups. Subscription names can contain letters, digits, underscores and hyphens, beginning with an alphanumeric character and limited to 64 characters. Group names use lowercase letters, digits and interior hyphens, up to 64 characters. Each group has unique subscription references and the `round-robin` strategy. Only `chatgpt` is supported.
+The configuration declares subscriptions and groups. Subscription names can contain letters, digits, underscores and hyphens, beginning with an alphanumeric character and limited to 64 characters. Group names use lowercase letters, digits and interior hyphens, up to 64 characters. Each group has unique subscription references and the `round-robin` strategy. The subscription provider is `chatgpt`. Self-hosted servers are declared in `upstreams`.
 
 ```yaml
 ---
@@ -53,6 +53,25 @@ groups:
 
 For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. MAG normalizes supported adapter inputs, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client request. This mode applies only to HTTP Responses and rejects WebSocket upgrades; other groups retain direct forwarding. Validate the integration and cancellation behavior before retiring an existing adapter.
 
+## Self-hosted inference
+
+Use [the ChatGPT configuration](config.example.yaml), [the local-only example](examples/local.yaml) or [the mixed example](examples/mixed.yaml) as a starting point. Set each upstream's `base_url` to its Responses API base, including any version prefix. Use the exact model ID the server accepts and record the capabilities and context limit verified for that model. A local-only group needs no ChatGPT sign-in. Start the upstream, validate the configuration, check availability with `mag status` and issue a key scoped to the group.
+
+A mixed group requires a literal `models.only` list. IDs declared by a listed upstream route to that upstream. The remaining allowlisted IDs route to ChatGPT. Each local ID can have only one owning upstream within a group. Local requests do not create or change ChatGPT conversation bindings. The catalog combines configured local models and authorized ChatGPT model metadata. Local entries stay visible if an inference server is temporarily unavailable. `mag status --json` checks configured local IDs against each upstream's `/models` endpoint without adding discovered IDs to the group.
+
+Use HTTP streaming for groups with self-hosted upstreams. These groups use native Responses forwarding. Check full-history tool continuation and compaction with your Codex version and model before deploying. An upstream can lack `/responses/compact`, `previous_response_id` or other optional operations. Choose capabilities that match the running server and model. Keep `litellm_compat` on ChatGPT-only groups.
+
+### Secret inputs
+
+| Purpose | Environment variable | File |
+| --- | --- | --- |
+| Upstream bearer credential | `api_key_env: MAG_UPSTREAM_PRIMARY_KEY` | `api_key_file: /run/secrets/inference-key` |
+| Metrics bearer token | `bearer_token_env: MAG_METRICS_TOKEN` | `bearer_token_file: /run/secrets/mag-metrics-token` |
+| ChatGPT sign-in import | `mag auth work --env MAG_CHATGPT_AUTH` | `mag auth work --file /path/to/auth.json` |
+| Codex client key | `MAG_CLIENT_KEY` in the Codex environment | Codex's client-side secret storage |
+
+Supply one source per credential. The configuration stores environment variable names and file paths. Set `unauthenticated: true` explicitly when an upstream needs no credential. Use HTTPS for authenticated upstreams over a network. `mag validate` checks configuration and secret references offline. Starting MAG requires any configured secret value to be present and valid. Restart MAG after changing the upstream or metrics secret. For `--env`, the variable must contain the same JSON accepted by `--file`. This is a one-time import into the existing credential store, where subsequent OAuth refreshes are persisted.
+
 ## Commands
 
 | Command | Result |
@@ -61,8 +80,9 @@ For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. 
 | `mag auth NAME --device` | Sign in with Codex device login |
 | `mag auth NAME --web` | Sign in with Codex browser login |
 | `mag auth NAME --file ./auth.json` | Import a copy of a managed Codex ChatGPT session |
+| `mag auth NAME --env VARIABLE` | Import a managed Codex ChatGPT session from a named environment variable |
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
-| `mag status [NAME] [--json]` | Show subscription usage and group readiness |
+| `mag status [NAME] [--json]` | Show subscription usage, upstream availability and group readiness |
 | `mag keys create --name NAME --group GROUP` | Issue a scoped client key and print its secret once |
 | `mag keys list` | List key IDs, owner IDs, display names and scopes |
 | `mag keys rotate ID` | Issue a replacement for the same owner and scopes |
@@ -122,6 +142,29 @@ Multi-subscription HTTP inference requires a `thread-id` or `session-id` header.
 
 Bindings survive restart when the state directory is preserved. A bound subscription that is unavailable is not silently replaced. Removing it from the group or replacing its account can cause a conflict. Pre-release untyped affinity records cannot be safely reconciled with the current typed identifiers and also cause a conflict. The model catalog can be requested without an identifier. These guarantees depend on stable client identifiers and preserved state. Separate groups can share subscriptions.
 
+### Remote model discovery
+
+For a group named `codex`, use one provider for the model IDs exposed by the group. The example uses a local model. Choose a default from your own catalog and supply the scoped key through `MAG_CLIENT_KEY`.
+
+```toml
+model = "local-instruct"
+model_provider = "mag"
+
+[model_providers.mag]
+name = "MAG"
+base_url = "http://127.0.0.1:8080/codex/v1"
+model_catalog_url = "http://127.0.0.1:8080/codex/v1/models"
+env_key = "MAG_CLIENT_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[features]
+api_key_model_discovery = true
+```
+
+Use a Codex Desktop or CLI build that supports remote catalog discovery. Remove any `model_catalog_json` override from the active configuration. Open a new conversation with the MAG provider and inspect the picker or `/model`. Catalog edits become visible on a successful client refresh. If a model is missing, check that the client loaded the intended provider and that its key is scoped to the catalog URL's group. Restart the client and open a fresh conversation when checking a provider change.
+
 ## Docker Compose
 
 Copy `compose.yml` and `config.example.yaml` into a private deployment directory, renaming the latter to `config.yaml`. Prepare an owner-only writable state directory. The image runs as UID and GID 65532 with a read-only root filesystem. Compose mounts the configuration read-only, stores credentials under `/data` and publishes `127.0.0.1:8080` on the host. A published release can be pinned with an image tag. For a local image, run `task docker:build` and set `image: mag:local` in the deployment copy.
@@ -141,6 +184,14 @@ docker compose logs -f
 
 The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership.
 
+To deploy with environment inputs, inject the upstream and metrics variables referenced by your configuration into the Compose process before starting it. The example forwards `MAG_UPSTREAM_PRIMARY_KEY`, `MAG_UPSTREAM_SECONDARY_KEY` and `MAG_METRICS_TOKEN`. Add any other configured variable names to the service's `environment` list. For a one-time ChatGPT import, inject `MAG_CHATGPT_AUTH` into the Compose process and run:
+
+```sh
+docker compose run --rm -e MAG_CHATGPT_AUTH mag auth main --env MAG_CHATGPT_AUTH
+```
+
+Use your configured subscription name in place of `main`. Remove the import variable from the invoking environment afterward. MAG stores refreshed credentials and the client key registry in the writable state directory. Apply environment-based secret rotation by recreating the Compose service with the new environment.
+
 To list or revoke keys in a running Compose service, use the installed binary in the container.
 
 ```sh
@@ -158,9 +209,17 @@ The listener uses plaintext HTTP. Restrict network access and use a protected tu
 
 `MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, macOS Keychain or Linux Secret Service stores an encryption key per subscription. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
 
+## Upgrade from v0.1.0
+
+Stop MAG and the processes that can write its state. Back up the configuration and state, keep the same `MAG_HOME`, OS account, credential backend, group names and subscription names, and validate the existing configuration with the new binary. Upgrade the CLI and server together. Check existing key access and subscription readiness before enabling the new groups.
+
+Existing keys retain their original scopes. Each pre-upgrade key starts a separate affinity namespace. Verify critical resumed conversations after upgrading because an older group-wide binding can be assigned anew. Replace old keys deliberately. New owner-scoped keys support rotation with affinity retention. The v0.1.0 binary rejects key registries containing the new owner fields, so an image-only downgrade can break key authorization after new keys have been issued. Keep downgrade state handling explicit and account for revocations and rotated credentials. An old key backup can restore revoked grants. An old OAuth credential backup can require a new ChatGPT sign-in.
+
+The offline STP transfer command was removed. Use v0.1.0 to complete or recover an in-progress transfer before upgrading. Existing MAG sessions with completed transfers use the regular MAG state paths.
+
 ## Forwarding
 
-MAG forwards POST `/<group>/v1/responses`, GET `/<group>/v1/responses` WebSocket upgrades, POST `/<group>/v1/responses/compact` and GET `/<group>/v1/models` to the corresponding fixed ChatGPT Codex backend routes. It supplies subscription authorization and removes local credentials and proxy metadata. Generation requests are not replayed after an upstream failure. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
+For ChatGPT-only groups, MAG forwards POST `/<group>/v1/responses`, GET `/<group>/v1/responses` WebSocket upgrades, POST `/<group>/v1/responses/compact` and GET `/<group>/v1/models` to the corresponding fixed ChatGPT Codex backend routes. It supplies subscription authorization and removes local credentials and proxy metadata. Generation requests are not replayed after an upstream failure. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
 
 ## License
 

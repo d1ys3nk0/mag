@@ -23,9 +23,15 @@ The checks give isolated Codex processes a scoped MAG key through `env_key` and 
 
 Before claiming live compatibility, use a dedicated authorized test profile and a disposable workspace. Record the Codex version and model. Compare a new conversation, model discovery, reasoning, a read-only tool call, continuation, cancellation, resume and compaction with direct Codex. Record transport, route, outcome and any differences. If a request is incompatible, preserve the error and investigate client configuration. Never normalize the payload to make a check pass.
 
+### Self-hosted compatibility
+
+Run a disposable upstream with a local or public test model and record its runtime revision, model identifier and llama.cpp or Basalt settings. Exercise native HTTP Responses, including text streaming, function calls and results, usage, cancellation and full-history continuation. Use an isolated Codex configuration with HTTP transport and a group-scoped key. Test discovery, switching and resuming through MAG separately from the direct upstream smoke test.
+
+Record which compaction behavior the client used. An HTTP 404 from an upstream's dedicated compact endpoint does not establish whether the same Codex build can complete compaction with ordinary Responses. Treat verified hardware and model combinations separately from fixture coverage. Qualify reasoning and vision before declaring them in a deployable catalog.
+
 ## Design
 
-Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Subscriptions coordinate ownership across processes. The credential package persists opaque session data. A provider owns sign-in, authorization, refresh, status and fixed upstream routing. Register new implementations at the subscription boundary and test their supported routes and identity rules.
+Keep the command entrypoint thin. The CLI owns command parsing, output and server lifetime. Subscriptions coordinate ownership across processes. The credential package persists opaque session data. The ChatGPT provider owns sign-in, authorization and refresh. Self-hosted routes are selected by model ID from the group configuration. Test supported operations and authorization for each backend.
 
 Keep inference bodies out of the provider interface. The router checks the client key and URL group before the proxy handles transport. Cover any new header exception with a focused test and explain why it is necessary. Use synthetic data and exercise observable behavior at the smallest useful public boundary.
 

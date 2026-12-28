@@ -7,12 +7,14 @@ Enable the private Prometheus listener separately from the inference listener.
 ```yaml
 metrics:
   listen: "0.0.0.0:9090"
-  bearer_token_file: /run/secrets/mag-metrics-token
+  bearer_token_env: MAG_METRICS_TOKEN
 ```
 
-Scrape `GET /metrics` over the private network using the bearer token. A non-loopback listener requires a token file containing at least 24 characters without whitespace. Keep the token file protected and restart MAG after rotation. An explicit loopback address such as `127.0.0.1:9090` allows local scraping without a token. Keep the metrics port off public ingress. Omitting `metrics` leaves the listener and recurring subscription collection disabled.
+Scrape `GET /metrics` over the private network using the bearer token. A non-loopback listener requires an environment variable or a file containing at least 24 characters without whitespace. Configure `bearer_token_env` or `bearer_token_file`. Protect the configured secret and restart MAG after rotation. An explicit loopback address such as `127.0.0.1:9090` allows local scraping without a token. Keep the metrics port off public ingress. Omitting `metrics` leaves the listener and recurring subscription collection disabled.
 
 ## Inference
+
+These metrics cover ChatGPT and self-hosted inference.
 
 - `mag_key_requests_total` counts HTTP Responses and compact requests, and forwarded WebSocket `response.create` turns. The `outcome` label is `success`, `error` or `canceled`. The `transport` label is `http` or `websocket`.
 - `mag_key_websocket_connections_total` counts WebSocket connection attempts separately. A successful connection records a client upgrade. That connection can contain zero or more turns.
@@ -28,7 +30,7 @@ MAG seeds the cache from subscription startup validation and refreshes it at fiv
 
 The `chatgpt_*` metric names match the legacy usage exporter, with a `subscription` label. They cover plan, rate limits and reset windows (main, code review and additional limits), model availability, credits, reset credits and spend controls. Absent upstream fields are omitted. Use `chatgpt_usage_scrape_success`, `chatgpt_usage_scrape_duration_seconds`, `chatgpt_usage_last_success_timestamp_seconds` and `chatgpt_usage_scrape_errors_total` to distinguish fresh observations from stale data. Collection never exports subscription account IDs, user emails or credentials.
 
-For a private Unix socket, precreate a directory owned by the MAG user with mode `0700` and configure an absolute socket path and token file:
+For a private Unix socket, precreate a directory owned by the MAG user with mode `0700` and configure an absolute socket path and a token source. This example uses a file.
 
 ```yaml
 metrics:

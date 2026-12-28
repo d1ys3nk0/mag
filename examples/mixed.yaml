@@ -1,0 +1,40 @@
+---
+
+server:
+  host: 0.0.0.0
+  port: 8080
+subscriptions:
+  work:
+    provider: chatgpt
+upstreams:
+  primary:
+    provider: openai-compatible
+    base_url: https://inference.example.com/v1
+    api_key_env: MAG_UPSTREAM_PRIMARY_KEY
+    wire_api: responses
+    models:
+      local-reasoner:
+        display_name: Local Reasoner
+        context_window: 32768
+        reasoning_efforts: [low, medium, high]
+        default_reasoning_effort: low
+        input_modalities: [text]
+        tools: true
+  secondary:
+    provider: openai-compatible
+    base_url: https://other-inference.example.com/v1
+    api_key_env: MAG_UPSTREAM_SECONDARY_KEY
+    wire_api: responses
+    models:
+      local-instruct:
+        display_name: Local Instruct
+        context_window: 8192
+        input_modalities: [text]
+        tools: true
+groups:
+  codex:
+    subscriptions: [work]
+    upstreams: [primary, secondary]
+    strategy: round-robin
+    models:
+      only: [gpt-6.3-astra, local-reasoner, local-instruct]

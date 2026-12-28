@@ -10,3 +10,5 @@ groups:
   default:
     subscriptions: [main]
     strategy: round-robin
+
+# See examples/local.yaml and examples/mixed.yaml for self-hosted upstreams.

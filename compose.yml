@@ -6,6 +6,10 @@ services:
     restart: unless-stopped
     stop_grace_period: 70s
     read_only: true
+    environment:
+      - MAG_UPSTREAM_PRIMARY_KEY
+      - MAG_UPSTREAM_SECONDARY_KEY
+      - MAG_METRICS_TOKEN
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
