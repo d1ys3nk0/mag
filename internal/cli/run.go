@@ -16,7 +16,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
@@ -24,6 +23,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/secret"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
@@ -80,8 +80,8 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 
 func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store) (func(), error) {
 	if cfg.Listen == "" {
-		if cfg.BearerTokenFile != "" {
-			return nil, errors.New("metrics bearer token file requires metrics.listen")
+		if cfg.BearerTokenFile != "" || cfg.BearerTokenEnv != "" {
+			return nil, errors.New("metrics bearer token source requires metrics.listen")
 		}
 		return func() {}, nil
 	}
@@ -100,17 +100,17 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		}
 	}
 	var token string
-	if cfg.BearerTokenFile != "" {
-		raw, err := os.ReadFile(cfg.BearerTokenFile)
+	if cfg.BearerTokenFile != "" || cfg.BearerTokenEnv != "" {
+		var err error
+		token, err = secret.Token(cfg.BearerTokenEnv, cfg.BearerTokenFile)
 		if err != nil {
-			return nil, errors.New("read metrics bearer token file")
+			return nil, fmt.Errorf("metrics bearer token: %w", err)
 		}
-		token = strings.TrimSpace(string(raw))
-		if len(token) < 24 || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		if len(token) < 24 {
 			return nil, errors.New("metrics bearer token must contain at least 24 characters without whitespace")
 		}
 	} else if ip := net.ParseIP(host); network == "unix" || ip == nil || !ip.IsLoopback() {
-		return nil, errors.New("non-loopback metrics listener requires metrics.bearer_token_file")
+		return nil, errors.New("non-loopback metrics listener requires metrics.bearer_token_env or metrics.bearer_token_file")
 	}
 	listener, cleanup, err := listenMetrics(network, address)
 	if err != nil {

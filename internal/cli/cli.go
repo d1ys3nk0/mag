@@ -9,19 +9,21 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/buildinfo"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider/chatgpt"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 const usage = `Usage:
   mag [--config PATH] run
   mag [--config PATH] validate
-  mag [--config PATH] auth NAME (--web | --device | --file PATH)
+  mag [--config PATH] auth NAME (--web | --device | --file PATH | --env VARIABLE)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
   mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...] [--service [--legacy-group GROUP]]
@@ -83,11 +85,12 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var web, device, asJSON bool
-	var file string
+	var file, env string
 	if cmd == "auth" {
 		flags.BoolVar(&web, "web", false, "")
 		flags.BoolVar(&device, "device", false, "")
 		flags.StringVar(&file, "file", "", "")
+		flags.StringVar(&env, "env", "", "")
 	}
 	if cmd == "status" {
 		flags.BoolVar(&asJSON, "json", false, "")
@@ -125,26 +128,42 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		if !ok {
 			return fmt.Errorf("subscription %q is not configured", name)
 		}
-		method := ""
-		switch {
-		case web && !device && file == "":
-			method = "web"
-		case device && !web && file == "":
-			method = "device"
-		case !web && !device && file != "":
-			method = "file"
-		default:
-			return errors.New("choose exactly one of --web, --device or --file PATH")
+		var method, source string
+		count := 0
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "web":
+				if !web {
+					return
+				}
+			case "device":
+				if !device {
+					return
+				}
+			case "file":
+				source = file
+			case "env":
+				source = env
+			}
+			method = f.Name
+			count++
+		})
+		if count != 1 || ((method == "file" || method == "env") && source == "") {
+			return errors.New("choose exactly one of --web, --device, --file PATH or --env VARIABLE")
 		}
 		s, err := m.Acquire(name, sub.Provider)
 		if err != nil {
 			return err
 		}
 		defer s.Close()
-		if method == "file" {
+		if method == "file" || method == "env" {
 			fmt.Fprintln(diagnostics, "Importing a copy. Avoid refreshing the same session in another client.")
 		}
-		return s.Client.Login(ctx, method, file)
+		secretNames := []string{cfg.Metrics.BearerTokenEnv}
+		for _, u := range cfg.Upstreams {
+			secretNames = append(secretNames, u.APIKeyEnv)
+		}
+		return s.Client.Login(chatgpt.WithLoginSecretNames(ctx, secretNames), method, source)
 	}
 	return showStatus(ctx, m, cfg, name, asJSON, out)
 }
@@ -163,17 +182,22 @@ type groupReport struct {
 	Models             any    `json:"models"`
 	Subscriptions      int    `json:"subscriptions"`
 	ReadySubscriptions int    `json:"ready_subscriptions"`
+	Upstreams          int    `json:"upstreams,omitempty"`
+	ReadyUpstreams     int    `json:"ready_upstreams,omitempty"`
 	ModelCount         int    `json:"model_count"`
 }
 type statusReport struct {
 	Subscriptions []subscriptionReport `json:"subscriptions"`
 	Groups        []groupReport        `json:"groups"`
+	Upstreams     []upstreamReport     `json:"upstreams,omitempty"`
 }
 
 func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config, name string, asJSON bool, out io.Writer) error {
 	if name != "" {
-		if _, ok := cfg.Subscriptions[name]; !ok {
-			return fmt.Errorf("subscription %q is not configured", name)
+		_, isSubscription := cfg.Subscriptions[name]
+		_, isUpstream := cfg.Upstreams[name]
+		if !isSubscription && !isUpstream {
+			return fmt.Errorf("subscription or upstream %q is not configured", name)
 		}
 	}
 	result := statusReport{Subscriptions: []subscriptionReport{}, Groups: []groupReport{}}
@@ -212,6 +236,19 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 			result.Subscriptions = append(result.Subscriptions, r)
 		}
 	}
+	upstreamReady := make(map[string]bool, len(cfg.Upstreams))
+	upstreamNames := make([]string, 0, len(cfg.Upstreams))
+	for n := range cfg.Upstreams {
+		upstreamNames = append(upstreamNames, n)
+	}
+	sort.Strings(upstreamNames)
+	for _, n := range upstreamNames {
+		report := upstreamStatus(ctx, n, cfg.Upstreams[n])
+		upstreamReady[n] = report.Ready
+		if name == "" || n == name {
+			result.Upstreams = append(result.Upstreams, report)
+		}
+	}
 	groups := make([]string, 0, len(cfg.Groups))
 	for n := range cfg.Groups {
 		groups = append(groups, n)
@@ -219,18 +256,13 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 	sort.Strings(groups)
 	for _, n := range groups {
 		g := cfg.Groups[n]
-		if name != "" {
-			found := false
-			for _, s := range g.Subscriptions {
-				if s == name {
-					found = true
-				}
-			}
-			if !found {
-				continue
-			}
+		if name != "" && !slices.Contains(g.Subscriptions, name) && !slices.Contains(g.Upstreams, name) {
+			continue
 		}
-		r := groupReport{Name: n, Strategy: g.Strategy, Models: g.Models, Subscriptions: len(g.Subscriptions)}
+		r := groupReport{
+			Name: n, Strategy: g.Strategy, Models: g.Models,
+			Subscriptions: len(g.Subscriptions), Upstreams: len(g.Upstreams),
+		}
 		if g.Models == nil {
 			r.Models = "all"
 		} else {
@@ -241,7 +273,24 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 				r.ReadySubscriptions++
 			}
 		}
-		r.Ready = r.ReadySubscriptions > 0
+		if len(g.Subscriptions) == 0 {
+			r.ModelCount = 0
+		}
+		for _, upstream := range g.Upstreams {
+			allowed := false
+			for model := range cfg.Upstreams[upstream].Models {
+				if g.Models.Allows(model) {
+					allowed = true
+					if len(g.Subscriptions) == 0 {
+						r.ModelCount++
+					}
+				}
+			}
+			if allowed && upstreamReady[upstream] {
+				r.ReadyUpstreams++
+			}
+		}
+		r.Ready = r.ReadySubscriptions > 0 || r.ReadyUpstreams > 0
 		result.Groups = append(result.Groups, r)
 	}
 	if asJSON {
@@ -273,6 +322,17 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 			fmt.Fprintln(out, s.Error)
 		}
 	}
+	for _, u := range result.Upstreams {
+		fmt.Fprintf(out, "Upstream %s (%s): ", u.Name, u.Provider)
+		if u.Ready {
+			fmt.Fprintln(out, "ready")
+		} else {
+			fmt.Fprintln(out, u.Error)
+		}
+		for _, model := range u.Models {
+			fmt.Fprintln(out, "  Model:", model)
+		}
+	}
 	for _, g := range result.Groups {
 		rule := "all"
 		models := cfg.Groups[g.Name].Models
@@ -283,7 +343,12 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 				rule = fmt.Sprintf("deny (%d)", len(models.Deny))
 			}
 		}
-		fmt.Fprintf(out, "Group %s: %d/%d ready, strategy %s, models %s\n", g.Name, g.ReadySubscriptions, g.Subscriptions, g.Strategy, rule)
+		if g.Upstreams == 0 {
+			fmt.Fprintf(out, "Group %s: %d/%d ready, strategy %s, models %s\n", g.Name, g.ReadySubscriptions, g.Subscriptions, g.Strategy, rule)
+		} else {
+			fmt.Fprintf(out, "Group %s: %d/%d subscriptions and %d/%d upstreams ready, strategy %s, models %s\n",
+				g.Name, g.ReadySubscriptions, g.Subscriptions, g.ReadyUpstreams, g.Upstreams, g.Strategy, rule)
+		}
 	}
 	return nil
 }

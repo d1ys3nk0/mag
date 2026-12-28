@@ -114,3 +114,60 @@ func TestRegistryStopsAndJoinsMaintenanceBeforeClose(t *testing.T) {
 	close(m.release)
 	<-done
 }
+
+func TestStartResolvesLocalOnlyUpstreamSecrets(t *testing.T) {
+	t.Setenv("MAG_HOME", t.TempDir())
+	t.Setenv("MAG_TEST_UPSTREAM_TOKEN", "synthetic-env")
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("synthetic-file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Upstreams: map[string]config.Upstream{
+		"env":   {APIKeyEnv: "MAG_TEST_UPSTREAM_TOKEN"},
+		"file":  {APIKeyFile: path},
+		"local": {Unauthenticated: true},
+	}}
+	m, err := subscription.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := m.Start(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	for name, want := range map[string]string{"env": "synthetic-env", "file": "synthetic-file", "local": ""} {
+		if got, ok := reg.UpstreamTokens[name]; !ok || got != want {
+			t.Errorf("upstream %s did not resolve its own credential", name)
+		}
+	}
+	t.Setenv("MAG_TEST_UPSTREAM_TOKEN", "")
+	if _, err := m.Start(t.Context(), cfg); err == nil {
+		t.Fatal("startup accepted an empty configured token")
+	}
+}
+
+func TestMixedGroupCanStartWithoutChatGPTCredentials(t *testing.T) {
+	t.Setenv("MAG_HOME", t.TempDir())
+	t.Setenv("MAG_CREDENTIAL_STORE", "file")
+	m, err := subscription.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Subscriptions: map[string]config.Subscription{"chatgpt": {Provider: "chatgpt"}},
+		Upstreams:     map[string]config.Upstream{"local": {Unauthenticated: true}},
+		Groups:        map[string]config.Group{"mixed": {Subscriptions: []string{"chatgpt"}, Upstreams: []string{"local"}}},
+	}
+	reg, err := m.Start(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Groups["mixed"] = config.Group{Subscriptions: []string{"chatgpt"}}
+	if _, err := m.Start(t.Context(), cfg); err == nil {
+		t.Fatal("legacy ChatGPT group started without credentials")
+	}
+}

@@ -172,3 +172,54 @@ func TestMetricsUnixSocketRecoversStaleAndPreservesFiles(t *testing.T) {
 		t.Fatalf("file changed: %q, %v", b, err)
 	}
 }
+
+func TestMetricsEnvironmentToken(t *testing.T) {
+	t.Setenv("MAG_TEST_METRICS_TOKEN", "012345678901234567890123")
+	dir, err := os.MkdirTemp("/tmp", "mag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	cfg := config.Metrics{
+		Listen:         "unix://" + filepath.Join(dir, "metrics.sock"),
+		BearerTokenEnv: "MAG_TEST_METRICS_TOKEN",
+	}
+	reg := &subscription.Registry{}
+	store, err := metrics.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	stop, err := serveMetrics(t.Context(), cfg, reg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if stop != nil {
+			stop()
+		}
+	})
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "metrics.sock"))
+	}}}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://unix/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("MAG_TEST_METRICS_TOKEN"))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics rejected the environment bearer token: HTTP %d", resp.StatusCode)
+	}
+	stop()
+	stop = nil
+	t.Setenv("MAG_TEST_METRICS_TOKEN", "")
+	if _, err := serveMetrics(t.Context(), cfg, reg, store); err == nil {
+		t.Fatal("accepted empty environment token")
+	}
+}

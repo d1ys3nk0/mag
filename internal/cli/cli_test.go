@@ -3,12 +3,16 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/cli"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 func TestValidateConfigurationOffline(t *testing.T) {
@@ -62,5 +66,56 @@ func TestStateMigrationCommandIsUnavailable(t *testing.T) {
 	err := cli.Run(context.Background(), []string{"migrate"}, &output, &output)
 	if err == nil || !strings.Contains(err.Error(), "unknown command") {
 		t.Fatalf("expected unknown command, got %v", err)
+	}
+}
+
+func TestAuthRejectsMultipleSecretSources(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	config := "subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  default: {subscriptions: [main], strategy: round-robin}\n"
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAG_HOME", filepath.Join(dir, "state"))
+	var output bytes.Buffer
+	err := cli.Run(t.Context(), []string{"--config", path, "auth", "main", "--file", "missing", "--env", "MAG_TEST_AUTH"}, &output, &output)
+	if err == nil || !strings.Contains(err.Error(), "choose exactly one") {
+		t.Fatalf("multiple auth sources were not rejected: %v", err)
+	}
+}
+
+func TestAuthImportsEnvironmentDocument(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	config := "subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  default: {subscriptions: [main], strategy: round-robin}\n"
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAG_HOME", filepath.Join(dir, "state"))
+	t.Setenv("MAG_CREDENTIAL_STORE", "file")
+	const account = "synthetic-account"
+	claims := fmt.Sprintf(`{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":%q}}`, time.Now().Add(time.Hour).Unix(), account)
+	token := "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".synthetic"
+	doc := fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"access_token":%q,"refresh_token":"synthetic-refresh","account_id":%q}}`, token, account)
+	t.Setenv("MAG_TEST_AUTH_DOCUMENT", doc)
+	var output bytes.Buffer
+	if err := cli.Run(t.Context(), []string{"--config", path, "auth", "main", "--env", "MAG_TEST_AUTH_DOCUMENT"}, &output, &output); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), token) {
+		t.Fatal("auth output disclosed the credential")
+	}
+	t.Setenv("MAG_TEST_AUTH_DOCUMENT", "")
+	manager, err := subscription.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := manager.Read("main", "chatgpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, _, err := session.Client.Authorization(t.Context())
+	if err != nil || headers.Get("ChatGPT-Account-ID") != account {
+		t.Fatalf("import did not persist the credentials: %v", err)
 	}
 }

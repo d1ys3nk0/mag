@@ -5,9 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/d1ys3nk0/mag/internal/config"
-	"github.com/d1ys3nk0/mag/internal/provider"
-	"github.com/d1ys3nk0/mag/internal/provider/chatgpt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,7 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/credential"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/provider/chatgpt"
+	"github.com/d1ys3nk0/mag/internal/secret"
 )
 
 var ErrBusy = errors.New("subscription is in use")
@@ -93,11 +94,12 @@ func (m *Manager) Acquire(name, kind string) (*Subscription, error) {
 
 // Registry holds one locked client for each configured subscription.
 type Registry struct {
-	InitialUsage  map[string]provider.UsageReading
-	Subscriptions map[string]*Subscription
-	Root          string
-	cancel        context.CancelFunc
-	maintenance   sync.WaitGroup
+	InitialUsage   map[string]provider.UsageReading
+	Subscriptions  map[string]*Subscription
+	UpstreamTokens map[string]string
+	Root           string
+	cancel         context.CancelFunc
+	maintenance    sync.WaitGroup
 }
 
 // StartMaintenance starts one worker for each named subscription that supports it.
@@ -146,7 +148,33 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	r := &Registry{Subscriptions: make(map[string]*Subscription, len(names)), Root: m.root}
+	r := &Registry{
+		Subscriptions:  make(map[string]*Subscription, len(names)),
+		UpstreamTokens: make(map[string]string, len(cfg.Upstreams)),
+		Root:           m.root,
+	}
+	for name, upstream := range cfg.Upstreams {
+		if upstream.Unauthenticated {
+			r.UpstreamTokens[name] = ""
+			continue
+		}
+		token, err := secret.Token(upstream.APIKeyEnv, upstream.APIKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("upstream %q: %w", name, err)
+		}
+		r.UpstreamTokens[name] = token
+	}
+
+	// A mixed group can still serve local models when its ChatGPT session is
+	// unavailable. A failed lock acquisition remains fatal for every subscription.
+	mixed := make(map[string]bool)
+	for _, group := range cfg.Groups {
+		if len(group.Upstreams) != 0 {
+			for _, name := range group.Subscriptions {
+				mixed[name] = true
+			}
+		}
+	}
 	for _, name := range names {
 		s, err := m.Acquire(name, cfg.Subscriptions[name].Provider)
 		if err != nil {
@@ -172,15 +200,15 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 			}
 			start := time.Now()
 			status, err := r.Subscriptions[name].Client.Status(ctx)
-			if err != nil {
+			if err != nil && !mixed[name] {
 				errs[i] = fmt.Errorf("validate %q: %w", name, err)
 				return
 			}
-			initial[i] = provider.UsageReading{Samples: status.Usage, Error: status.UsageErr, Finished: time.Now(), Duration: time.Since(start)}
+			initial[i] = provider.UsageReading{Samples: status.Usage, Error: errors.Join(err, status.UsageErr), Finished: time.Now(), Duration: time.Since(start)}
 		}(i, name)
 	}
 	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
+	if err := errors.Join(append(errs, ctx.Err())...); err != nil {
 		_ = r.Close()
 		return nil, err
 	}

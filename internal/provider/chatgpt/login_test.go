@@ -25,30 +25,32 @@ func TestCodexLoginUsesIsolatedHome(t *testing.T) {
 			fake := fmt.Sprintf(`#!/bin/sh
 set -eu
 [ "$*" = '%s' ]
-[ "$CODEX_HOME" != "$ORIGINAL_HOME" ]
+[ "$CODEX_HOME" != %q ]
 [ . -ef "$CODEX_HOME" ]
 [ -z "${CODEX_REFRESH_TOKEN_URL_OVERRIDE-}" ]
 [ -z "${OPENAI_API_KEY-}" ]
 [ -z "${MAG_API_KEY-}" ]
-printf '%%s' "$CODEX_HOME" > "$TEST_MARKER"
+[ -z "${INFERENCE_SERVICE_AUTH-}" ]
+[ -z "${BROWSER-}" ]
+printf '%%s' "$CODEX_HOME" > %q
 umask 077
 cat > auth.json <<'AUTH'
 %s
 AUTH
-`, expectedArgs, fixtureAuth(time.Now().Add(time.Hour)))
+`, expectedArgs, original, marker, fixtureAuth(time.Now().Add(time.Hour)))
 			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(fake), 0700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("CODEX_HOME", original)
-			t.Setenv("ORIGINAL_HOME", original)
-			t.Setenv("TEST_MARKER", marker)
+			t.Setenv("INFERENCE_SERVICE_AUTH", "synthetic-upstream-token")
+			t.Setenv("BROWSER", "synthetic-allowed-name-token")
 			t.Setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://example.test")
 			t.Setenv("OPENAI_API_KEY", "synthetic-api-key")
 			t.Setenv("MAG_API_KEY", "synthetic-local-key")
 			store := new(memoryStore)
 			client := New(store)
-			if err := client.Login(t.Context(), method, ""); err != nil {
+			if err := client.Login(WithLoginSecretNames(t.Context(), []string{"BROWSER"}), method, ""); err != nil {
 				t.Fatal(err)
 			}
 			used, err := os.ReadFile(marker)
@@ -67,5 +69,20 @@ AUTH
 				t.Fatalf("login did not import credentials: %v", err)
 			}
 		})
+	}
+}
+
+func TestLoginImportsEnvironmentCredentials(t *testing.T) {
+	t.Setenv("MAG_TEST_AUTH_DOCUMENT", string(fixtureAuth(time.Now().Add(time.Hour))))
+	store := new(memoryStore)
+	client := New(store)
+	if err := client.Login(t.Context(), "env", "MAG_TEST_AUTH_DOCUMENT"); err != nil {
+		t.Fatal(err)
+	}
+	// The import is persisted, and ordinary startup does not consult the import environment.
+	t.Setenv("MAG_TEST_AUTH_DOCUMENT", "invalid replacement")
+	headers, _, err := New(store).Authorization(t.Context())
+	if err != nil || headers.Get("ChatGPT-Account-ID") != "example-account" {
+		t.Fatalf("persisted credentials are unavailable: %v", err)
 	}
 }
