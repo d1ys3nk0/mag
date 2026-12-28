@@ -53,8 +53,8 @@ func (s *Store) Exists() (bool, error) {
 // Keyring stores only a 32-byte encryption key. The encrypted credential is
 // atomically replaced on disk so large Codex tokens fit macOS Keychain limits.
 
-func (s *Store) loadKey(service string) ([]byte, error) {
-	value, err := keyring.Get(service, s.key)
+func (s *Store) loadKey() ([]byte, error) {
+	value, err := keyring.Get("mag", s.key)
 	if errors.Is(err, keyring.ErrNotFound) {
 		return nil, os.ErrNotExist
 	}
@@ -68,9 +68,7 @@ func (s *Store) loadKey(service string) ([]byte, error) {
 	return key, nil
 }
 
-func (s *Store) Load() ([]byte, error) { return s.load("mag") }
-
-func (s *Store) load(service string) ([]byte, error) {
+func (s *Store) Load() ([]byte, error) {
 	backend, err := s.backend()
 	if err != nil {
 		return nil, err
@@ -82,7 +80,7 @@ func (s *Store) load(service string) ([]byte, error) {
 	if backend == "file" {
 		return data, nil
 	}
-	key, err := s.loadKey(service)
+	key, err := s.loadKey()
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +143,7 @@ func (s *Store) Save(data []byte) error {
 				return fmt.Errorf("save credentials key to system keyring: %w", err)
 			}
 		} else {
-			key, err = s.loadKey("mag")
+			key, err = s.loadKey()
 			if err != nil {
 				return err
 			}
@@ -214,18 +212,14 @@ func (s *Store) Delete() error {
 }
 
 func writeAtomic(path string, data []byte) error {
-	return writeMode(path, data, 0600, ".mag-*", os.Rename)
-}
-
-func writeMode(path string, data []byte, mode os.FileMode, pattern string, publish func(string, string) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), pattern)
+	f, err := os.CreateTemp(filepath.Dir(path), ".mag-*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	defer f.Close()
-	if err = f.Chmod(mode); err != nil {
+	if err = f.Chmod(0600); err != nil {
 		return err
 	}
 	if _, err = f.Write(data); err != nil {
@@ -237,10 +231,19 @@ func writeMode(path string, data []byte, mode os.FileMode, pattern string, publi
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = publish(tmp, path); err != nil {
+	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(path))
+}
+
+func syncDirectory(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 func removeRegular(path string) error {
