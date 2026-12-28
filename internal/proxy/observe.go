@@ -233,6 +233,11 @@ type wsObservation struct {
 	ended       bool
 }
 
+func listedModel(models modelPolicy, id string) bool {
+	list, ok := models.(interface{ Lists(string) bool })
+	return ok && list.Lists(id)
+}
+
 func (s *wsObservation) start(payload []byte) bool {
 	if s.record == nil {
 		return true
@@ -243,7 +248,7 @@ func (s *wsObservation) start(payload []byte) bool {
 		return false
 	}
 	model, _ := fieldString(payload, "model")
-	if s.models == nil {
+	if !listedModel(s.models, model) {
 		model = ""
 	}
 	s.pending = append(s.pending, &wsTurn{turn: turn{start: time.Now(), model: model}})

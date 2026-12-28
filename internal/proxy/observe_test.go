@@ -11,9 +11,13 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/metrics"
+	"github.com/d1ys3nk0/mag/internal/policy"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/gorilla/websocket"
+	"go.yaml.in/yaml/v3"
 )
+
+func (m allowedModel) Lists(id string) bool { return m.Allows(id) }
 
 func observedProxy(upstream *httptest.Server, events chan<- metrics.Event) http.Handler {
 	target, _ := url.Parse(upstream.URL)
@@ -195,5 +199,27 @@ func TestHTTPCancellationCancelsUpstreamAndRecordsMissingUsage(t *testing.T) {
 				t.Fatal("missing canceled usage record")
 			}
 		})
+	}
+}
+
+func TestUnboundedPoliciesDoNotPersistRequestLabels(t *testing.T) {
+	for _, rule := range []string{"deny: [blocked]", "only: [{regex: 'free-.*'}]", ""} {
+		var models interface{ Allows(string) bool }
+		if rule != "" {
+			var policyRule policy.ModelPolicy
+			if err := yaml.Unmarshal([]byte(rule), &policyRule); err != nil {
+				t.Fatal(err)
+			}
+			models = &policyRule
+		}
+		var event metrics.Event
+		h := proxy.NewObservedRouter(func(_, path string) (proxy.Route, int) {
+			return proxy.Route{Path: path, Models: models, LiteLLMCompat: rule == "", Select: func(context.Context, http.Header) (proxy.Source, int) { return nil, 503 }}, 0
+		}, "", func(_ context.Context, e metrics.Event) { event = e })
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"free-label","input":"test"}`)))
+		if event.Model != "_unknown" {
+			t.Errorf("%q retained untrusted label %q", rule, event.Model)
+		}
 	}
 }

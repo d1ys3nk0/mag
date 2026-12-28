@@ -110,3 +110,16 @@ func (p *ModelPolicy) Allows(model string) bool {
 	}
 	return !allow
 }
+
+// Lists reports whether the ID was explicitly allowlisted as a literal.
+// Arbitrary IDs accepted by regex and deny rules are not safe metric labels.
+func (p *ModelPolicy) Lists(id string) bool {
+	if p != nil && id != "" {
+		for _, entry := range p.Only {
+			if entry.Literal == id {
+				return true
+			}
+		}
+	}
+	return false
+}

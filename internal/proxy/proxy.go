@@ -139,7 +139,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unknown model", http.StatusNotFound)
 		return
 	}
-	if observed != nil {
+	if observed != nil && (local || listedModel(route.Models, model)) {
 		observed.model = model
 	}
 	compatStreamRequested := false
