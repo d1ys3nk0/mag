@@ -36,6 +36,11 @@ func TestCodexRemoteDiscovery(t *testing.T) {
 	const id = "qwen4-35b-a3b-unbound-mxfp8-ple-q8_0"
 	const second = "muse-glimmer-1.5-30b-mxfp8"
 	cloud := []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}
+	type turn struct {
+		model, thread string
+		history       bool
+	}
+	turns := make(chan turn, 16)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/models" {
 			if r.Header.Get("Authorization") != "Bearer synthetic" {
@@ -48,13 +53,23 @@ func TestCodexRemoteDiscovery(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
 			return
 		}
-		if r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer synthetic-local" {
+		var body struct {
+			Model string
+			Input json.RawMessage
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid Responses input")
+			http.Error(w, "invalid", 400)
+			return
+		}
+		path, key := "/v1/responses", "Bearer synthetic-local"
+		if slices.Contains(cloud, body.Model) {
+			path, key = "/responses", "Bearer synthetic"
+		}
+		if r.URL.Path != path || r.Header.Get("Authorization") != key {
 			t.Error("wrong route or credential")
 		}
-		var body struct{ Model string }
-		if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != id {
-			t.Error("wrong model")
-		}
+		turns <- turn{body.Model, r.Header.Get("Thread-Id"), strings.Contains(string(body.Input), "MAG_DISCOVERY_OK")}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, `event: response.created
 data: {"type":"response.created","response":{"id":"resp_test","status":"in_progress","output":[]}}
@@ -106,15 +121,32 @@ api_key_model_discovery=true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "codex", "exec", "--no-subagents", "--skip-git-repo-check", "--color", "never", "synthetic turn")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "MAG_CLIENT_KEY=" + key, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"}
-	out, err := cmd.CombinedOutput()
-	cache, readErr := os.ReadFile(filepath.Join(home, "models_cache.json"))
-	if err != nil || !strings.Contains(string(out), "MAG_DISCOVERY_OK") || readErr != nil {
-		t.Fatalf("remote discovery: %v, cache: %v, output: %s", err, readErr, strings.ReplaceAll(string(out), key, "[redacted]"))
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "MAG_CLIENT_KEY=" + key, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"}
+	var thread string
+	for i, slug := range []string{cloud[0], id, second, cloud[0]} {
+		args := []string{"exec", "--no-subagents", "--skip-git-repo-check", "--color", "never", "-m", slug, "synthetic turn"}
+		if i > 0 {
+			args = []string{"exec", "resume", "--last", "--skip-git-repo-check", "-m", slug, "continue"}
+		}
+		cmd := exec.CommandContext(ctx, "codex", args...)
+		cmd.Dir = home
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "MAG_DISCOVERY_OK") || len(turns) != 1 {
+			t.Fatalf("turn %d: %v, output: %s", i, err, strings.ReplaceAll(string(out), key, "[redacted]"))
+		}
+		got := <-turns
+		if i == 0 {
+			thread = got.thread
+		}
+		if got.model != slug || thread == "" || got.thread != thread || i > 0 && !got.history {
+			t.Fatalf("turn %d lost model, identity or history: %s, same thread=%v, history=%v", i, got.model, got.thread == thread, got.history)
+		}
 	}
-
+	cache, err := os.ReadFile(filepath.Join(home, "models_cache.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var result struct{ Models []struct{ Slug string } }
 	if err := json.Unmarshal(cache, &result); err != nil {
 		t.Fatal(err)
