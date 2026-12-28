@@ -304,3 +304,84 @@ func TestLiteLLMHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteLLMAggregationRejectsOversizedUpstream(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(io.Writer) error
+	}{
+		{
+			name: "multiline event",
+			write: func(w io.Writer) error {
+				line := "data: " + strings.Repeat("x", 1<<20) + "\n"
+				for range 65 {
+					if _, err := io.WriteString(w, line); err != nil {
+						return err
+					}
+				}
+				_, err := io.WriteString(w, "\n")
+				return err
+			},
+		},
+		{
+			name: "stream accumulation",
+			write: func(w io.Writer) error {
+				comment := ": " + strings.Repeat("x", 1<<20) + "\n\n"
+				for range 129 {
+					if _, err := io.WriteString(w, comment); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
+			name: "fallback output count",
+			write: func(w io.Writer) error {
+				for i := range 4097 {
+					format := "data: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":{\"type\":\"message\"}}\n\n"
+					if _, err := fmt.Fprintf(w, format, i); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
+			name: "terminal output count",
+			write: func(w io.Writer) error {
+				_, err := io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{}"+strings.Repeat(",{}", 4096)+"]}}\n\n")
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.write(w) == nil {
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
+				}
+			}))
+			defer upstream.Close()
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := proxy.NewRouter(func(string, string) (proxy.Route, int) {
+				return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+					Select: func(context.Context, http.Header) (proxy.Source, int) {
+						return source{target}, 0
+					},
+				}, 0
+			}, "")
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"m"}`))
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, req)
+			var body map[string]any
+			if result.Code != http.StatusBadGateway || json.Unmarshal(result.Body.Bytes(), &body) != nil || body["error"] == nil {
+				t.Fatalf("expected structured gateway error, got HTTP %d", result.Code)
+			}
+		})
+	}
+}

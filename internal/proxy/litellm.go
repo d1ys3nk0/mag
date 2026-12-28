@@ -202,75 +202,181 @@ func compatResponse(resp *http.Response, stream bool, secrets []string) error {
 		return nil
 	}
 	defer resp.Body.Close()
-	scanner := bufio.NewScanner(resp.Body)
+	body, err := aggregateCompatStream(resp.Body)
+	if err != nil {
+		return err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Type", "application/json")
+	return nil
+}
+
+const (
+	maxCompatAggregateStream = 2 * maxPayload
+	maxCompatOutputItems     = 4096
+)
+
+type compatOutputItem struct {
+	raw  json.RawMessage
+	done bool
+}
+
+type compatOutput struct {
+	items map[int]compatOutputItem
+	size  int
+}
+
+func (o *compatOutput) add(index int, raw json.RawMessage, done bool) error {
+	old, exists := o.items[index]
+	if old.done && !done {
+		return nil
+	}
+	size := o.size - len(old.raw) + len(raw)
+	if size > maxPayload || (!exists && len(o.items) == maxCompatOutputItems) {
+		return errors.New("aggregated output exceeds limits")
+	}
+	o.items[index] = compatOutputItem{raw: raw, done: done}
+	o.size = size
+	return nil
+}
+
+func (o *compatOutput) finish(raw json.RawMessage) ([]byte, error) {
+	var result map[string]json.RawMessage
+	if json.Unmarshal(raw, &result) != nil || result == nil {
+		return nil, errors.New("invalid terminal response")
+	}
+	output := bytes.TrimSpace(result["output"])
+	hasOutput := false
+	if len(output) != 0 && output[0] == '[' {
+		decoder := json.NewDecoder(bytes.NewReader(output))
+		if _, err := decoder.Token(); err != nil {
+			return nil, errors.New("invalid terminal output")
+		}
+		for count := 0; decoder.More(); count++ {
+			if count == maxCompatOutputItems {
+				return nil, errors.New("terminal output exceeds item limit")
+			}
+			var item json.RawMessage
+			if err := decoder.Decode(&item); err != nil {
+				return nil, errors.New("invalid terminal output")
+			}
+			hasOutput = true
+		}
+	}
+	if !hasOutput {
+		keys := make([]int, 0, len(o.items))
+		for k := range o.items {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		var merged bytes.Buffer
+		merged.WriteByte('[')
+		for index, k := range keys {
+			if index != 0 {
+				merged.WriteByte(',')
+			}
+			merged.Write(o.items[k].raw)
+		}
+		merged.WriteByte(']')
+		result["output"] = merged.Bytes()
+	}
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(result); err != nil {
+		return nil, err
+	}
+	if body.Len() > maxPayload {
+		return nil, errors.New("aggregated response exceeds size limit")
+	}
+	return bytes.TrimSuffix(body.Bytes(), []byte{'\n'}), nil
+}
+
+func aggregateCompatStream(body io.Reader) ([]byte, error) {
+	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxPayload)
-	items := map[int]json.RawMessage{}
-	text := map[int]json.RawMessage{}
-	var data []string
+	output := compatOutput{items: make(map[int]compatOutputItem)}
+	var data bytes.Buffer
+	var frameSize, streamSize int
+	var hasData bool
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimLeft(line[5:], " "))
+		line := scanner.Bytes()
+		frameSize += len(line) + 1
+		streamSize += len(line) + 1
+		if frameSize > maxPayload || streamSize > maxCompatAggregateStream {
+			return nil, errors.New("upstream stream exceeds aggregation limits")
+		}
+		if content, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if hasData {
+				data.WriteByte('\n')
+			}
+			hasData = true
+			data.Write(bytes.TrimLeft(content, " "))
 			continue
 		}
-		if line != "" || len(data) == 0 {
+		if len(line) != 0 {
 			continue
 		}
-		payload := strings.Join(data, "\n")
-		data = nil
+		frameSize = 0
+		if !hasData {
+			continue
+		}
+		hasData = false
 		var event struct {
 			Type     string          `json:"type"`
 			Index    *int            `json:"output_index"`
 			Item     json.RawMessage `json:"item"`
-			Text     string          `json:"text"`
+			Text     json.RawMessage `json:"text"`
 			Response json.RawMessage `json:"response"`
 		}
-		if json.Unmarshal([]byte(payload), &event) != nil {
+		err := json.Unmarshal(data.Bytes(), &event)
+		data.Reset()
+		if err != nil {
 			continue
 		}
 		switch event.Type {
 		case "response.output_item.done":
 			if event.Index != nil && len(event.Item) > 0 {
-				items[*event.Index] = event.Item
+				if err := output.add(*event.Index, event.Item, true); err != nil {
+					return nil, err
+				}
 			}
 		case "response.output_text.done":
 			if event.Index != nil {
-				text[*event.Index], _ = json.Marshal(map[string]any{"type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": event.Text, "annotations": []any{}}}})
+				item, ok := compatTextItem(event.Text)
+				if ok {
+					if err := output.add(*event.Index, item, false); err != nil {
+						return nil, err
+					}
+				}
 			}
 		case "response.failed", "error":
-			return errors.New("upstream request failed")
+			return nil, errors.New("upstream request failed")
 		case "response.completed", "response.incomplete":
-			var result map[string]json.RawMessage
-			if json.Unmarshal(event.Response, &result) != nil || result == nil {
-				return errors.New("invalid terminal response")
-			}
-			var output []json.RawMessage
-			if json.Unmarshal(result["output"], &output) != nil || len(output) == 0 {
-				for k, v := range items {
-					text[k] = v
-				}
-				keys := make([]int, 0, len(text))
-				for k := range text {
-					keys = append(keys, k)
-				}
-				sort.Ints(keys)
-				output = make([]json.RawMessage, 0, len(keys))
-				for _, k := range keys {
-					output = append(output, text[k])
-				}
-				result["output"], _ = json.Marshal(output)
-			}
-			body, err := json.Marshal(result)
-			if err != nil {
-				return err
-			}
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			resp.ContentLength = int64(len(body))
-			resp.Header.Set("Content-Type", "application/json")
-			return nil
+			return output.finish(event.Response)
 		}
 	}
-	return errors.New("upstream stream ended without a completed response")
+	if err := scanner.Err(); err != nil {
+		return nil, errors.New("could not read upstream event stream")
+	}
+	return nil, errors.New("upstream stream ended without a completed response")
+}
+
+func compatTextItem(text json.RawMessage) (json.RawMessage, bool) {
+	if len(text) == 0 || bytes.Equal(text, []byte("null")) {
+		text = json.RawMessage(`""`)
+	}
+	if text[0] != '"' {
+		return nil, false
+	}
+	prefix := `{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":`
+	suffix := `,"annotations":[]}]}`
+	item := make(json.RawMessage, 0, len(prefix)+len(text)+len(suffix))
+	item = append(item, prefix...)
+	item = append(item, text...)
+	item = append(item, suffix...)
+	return item, true
 }
 
 type compatStream struct {
