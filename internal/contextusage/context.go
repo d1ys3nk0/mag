@@ -37,6 +37,9 @@ func Analyze(payload []byte) *Context {
 	}
 	c := &Context{Partial: true, Start: "uncertain"}
 	additionalTools := false
+	var liteTools json.RawMessage
+	toolsOverlap := false
+	mcpIncomplete := false
 	unknownDeveloper := false
 	baseOverlap := false
 	topInstructions := false
@@ -76,8 +79,9 @@ func Analyze(payload []byte) *Context {
 	if raw, ok := req["input"]; ok && json.Unmarshal(raw, &items) == nil {
 		for _, rawItem := range items {
 			var item struct {
-				Type    string `json:"type"`
-				Role    string `json:"role"`
+				Tools   json.RawMessage `json:"tools"`
+				Type    string          `json:"type"`
+				Role    string          `json:"role"`
 				Content []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
@@ -94,8 +98,11 @@ func Analyze(payload []byte) *Context {
 				continue
 			}
 			if item.Type == "additional_tools" {
+				if additionalTools {
+					toolsOverlap = true
+				}
 				additionalTools = true
-				c.ambiguous = true
+				liteTools = item.Tools
 				continue
 			}
 			if len(item.Content) == 0 {
@@ -131,7 +138,15 @@ func Analyze(payload []byte) *Context {
 	} else {
 		c.ambiguous = true
 	}
-	if raw, ok := req["tools"]; ok {
+	raw, ok := req["tools"]
+	if additionalTools {
+		if ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			toolsOverlap = true
+		}
+		raw = liteTools
+		ok = len(raw) > 0
+	}
+	if ok && !toolsOverlap {
 		var list []json.RawMessage
 		if json.Unmarshal(raw, &list) == nil && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			var total, mcp int64
@@ -155,11 +170,13 @@ func Analyze(payload []byte) *Context {
 				if json.Unmarshal(tool, &declaration) == nil && declaration.Type == "mcp" {
 					foundMCP = true
 					mcp += *n
+				} else {
+					mcpIncomplete = true
 				}
 			}
 			if valid {
 				c.Tools = &total
-				if foundMCP {
+				if foundMCP || len(list) == 0 {
 					c.MCP = &mcp
 				}
 				var compact bytes.Buffer
@@ -176,11 +193,10 @@ func Analyze(payload []byte) *Context {
 	if unknownDeveloper {
 		c.Developer = nil
 	}
-	if additionalTools {
-		c.Tools = nil
-		c.MCP = nil
-		c.hasToolsDigest = false
+	if toolsOverlap {
+		c.ambiguous = true
 	}
+	c.Partial = mcpIncomplete || c.ambiguous || c.Base == nil || c.Developer == nil || c.Tools == nil || c.MCP == nil
 	return c
 }
 
