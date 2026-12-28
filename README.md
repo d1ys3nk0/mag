@@ -53,7 +53,7 @@ groups:
 
 For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. MAG normalizes supported adapter inputs, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client request. This mode applies only to HTTP Responses and rejects WebSocket upgrades; other groups retain direct forwarding. Validate the integration and cancellation behavior before retiring an existing adapter.
 
-## Commands and migration
+## Commands
 
 | Command | Result |
 | --- | --- |
@@ -68,10 +68,9 @@ For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. 
 | `mag keys rotate ID` | Issue a replacement for the same owner and scopes |
 | `mag keys revoke ID` | Remove a client key from the registry |
 | `mag run` | Validate subscriptions and serve configured groups |
-| `mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]` | Transfer state between the previous installation and MAG while both are offline |
 | `mag version` | Print version and revision |
 
-The old `add`, `del`, `list`, positional `run NAME` and listener flags are removed. Declare the existing subscription name in YAML, set the server options there and use `mag run`. `logout` deletes stored credentials. See [Migrate legacy state](#migrate-legacy-state) to reuse existing sign-ins and conversation bindings.
+The old `add`, `del`, `list`, positional `run NAME` and listener flags are removed. Declare the existing subscription name in YAML, set the server options there and use `mag run`. `logout` deletes stored credentials.
 
 File import leaves the source unchanged. Import a session you control and stop other clients from refreshing the same session. Two independent applications rotating one refresh token can invalidate each other. Device and browser login invoke `codex login` in an isolated temporary home. API-key-only files and FedRAMP workspaces are unsupported.
 
@@ -100,34 +99,6 @@ When MAG is running, revocation succeeds only after the server saves the denial 
 Revoking a MAG service key disconnects all traffic using that key. Revoke an individual employee's LiteLLM Virtual Key in LiteLLM.
 
 The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials.
-
-## Migrate legacy state
-
-1. Stop the previous gateway and MAG, including any service or container that can restart them. Wait for in-flight requests and token refresh to finish. Stop every command that can write state, including `auth`, `logout` and `status`. Stop other clients sharing a copy of the same refresh token. Keep both services stopped until the command reports completion.
-2. Back up the previous gateway configuration and full state directory with ownership and permissions in encrypted storage. For keyring accounts, also back up the corresponding `stp` entries using your keyring's protected backup procedure. Keep the backup private and use the same OS user and unlocked keyring for migration.
-3. Use the exact absolute state paths seen by the binaries. The initial MAG directory must be unused, and its parent must exist. Use private state directories on local filesystems that support advisory locks and atomic path exchange, such as APFS or ext4. Run the command from the OS environment where those state paths and, if applicable, the keyring are available.
-
-   ```sh
-   mag migrate --stp-home /absolute/path/to/legacy-state --mag-home /absolute/path/to/mag \
-  --stp-alias main --mag-alias wrk01
-   ```
-
-4. Use the resulting subscription aliases in the MAG configuration and keep the `default` group for direct clients. A rename is optional. Omit both alias flags to keep all subscription names on the initial transfer. Update `STP_*` environment settings to their `MAG_*` equivalents and point `MAG_HOME` at the destination. Remove the old listener token configuration.
-5. Issue a direct key for each authorized owner in `default`. For an existing LiteLLM group moving from the previous gateway's `default` URL group, issue one scoped service key with `mag keys create --name "LiteLLM service" --service --group litellm --legacy-group default`. The legacy group option grants this service owner access to the old conversation binding namespace. Use that option only for the existing integration trusted to resume those conversations. Run `mag status`, start `mag run`, then verify direct access and resume a known conversation through the service route.
-
-The command transfers named credentials and persistent bindings offline. It preserves existing file or keyring storage per subscription and verifies staged credentials before publishing them and retiring old entries. It refuses live account locks and conflicting destination state. The retired root keeps its lock directory and a small file at `credentials` that prevents the old service from opening the store. Keep both roots and their `.mag-transfer.*` files for restart recovery and rollback.
-
-If the command fails or is interrupted, keep both services stopped. Resolve the reported error and repeat the same command with the same roots and direction. An interrupted migration can temporarily fence both roots. A completed command can be repeated after MAG has refreshed credentials without reverting them.
-
-### Roll back to the previous installation
-
-Stop MAG and disable automatic restarts. Wait for in-flight requests and renewal to finish, and stop all state-writing CLI commands. Keep the previous gateway stopped and take a protected backup of the current MAG state and keyring entries. Run the same command with `--rollback`.
-
-```sh
-mag migrate --stp-home /absolute/path/to/legacy-state --mag-home /absolute/path/to/mag --rollback
-```
-
-Rollback uses the journal to restore the original subscription alias and publishes current MAG credentials and bindings to the previous installation, including tokens rotated since cutover. Owner-scoped MAG bindings stay isolated from the legacy group namespace. MAG client grants stay in `MAG_HOME`. Use the original gateway binary and configuration, set `STP_HOME` to the legacy state root, and check `stp status` before restarting. A pre-migration backup may contain a refresh token that has already rotated. Recover an interrupted rollback by rerunning the rollback command against the same roots.
 
 ## Connect Codex
 
@@ -168,7 +139,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership. To reuse legacy state, follow [Migrate legacy state](#migrate-legacy-state) before starting MAG.
+The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership.
 
 To list or revoke keys in a running Compose service, use the installed binary in the container.
 

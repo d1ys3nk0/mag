@@ -14,7 +14,6 @@ import (
 
 	"github.com/d1ys3nk0/mag/internal/buildinfo"
 	"github.com/d1ys3nk0/mag/internal/config"
-	"github.com/d1ys3nk0/mag/internal/credential"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
@@ -29,7 +28,6 @@ const usage = `Usage:
   mag keys rotate ID
   mag keys list
   mag keys revoke ID
-  mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]
   mag version`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
@@ -65,7 +63,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if cmd == "add" || cmd == "del" || cmd == "list" {
 		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
 	}
-	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "migrate" && cmd != "keys" {
+	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "keys" {
 		return errors.New("unknown command, see mag --help")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -74,9 +72,6 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	}
 	if cmd == "keys" {
 		return keys(configPath, args, out)
-	}
-	if cmd == "migrate" {
-		return migrate(args, out)
 	}
 	var name string
 	if (cmd == "auth" || cmd == "logout" || cmd == "status") && len(args) > 0 && args[0] != "--json" {
@@ -152,24 +147,6 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		return s.Client.Login(ctx, method, file)
 	}
 	return showStatus(ctx, m, cfg, name, asJSON, out)
-}
-
-func migrate(args []string, out io.Writer) error {
-	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	stp := flags.String("stp-home", "", "")
-	mag := flags.String("mag-home", "", "")
-	rollback := flags.Bool("rollback", false, "")
-	stpAlias := flags.String("stp-alias", "", "")
-	magAlias := flags.String("mag-alias", "", "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *stp == "" || *mag == "" {
-		return errors.New("use mag migrate --stp-home PATH --mag-home PATH [--stp-alias NAME --mag-alias NAME] [--rollback]")
-	}
-	if err := credential.MigrateAlias(*stp, *mag, *rollback, *stpAlias, *magAlias); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintln(out, "State transfer complete")
-	return err
 }
 
 type subscriptionReport struct {

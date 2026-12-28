@@ -27,7 +27,7 @@ func TestValidateConfigurationOffline(t *testing.T) {
 	}
 }
 
-func TestRemovedCommandsOfferMigration(t *testing.T) {
+func TestRemovedCommandsPointToConfiguration(t *testing.T) {
 	for _, args := range [][]string{{"add", "main"}, {"del", "main"}, {"list"}, {"run", "main"}} {
 		var output bytes.Buffer
 		err := cli.Run(context.Background(), args, &output, &output)
@@ -52,7 +52,15 @@ func TestMAGIdentityAndConfiguration(t *testing.T) {
 	if err := cli.Run(context.Background(), []string{"--help"}, &output, &output); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(output.String(), "mag [--config PATH]") || strings.Contains(output.String(), "stp ") {
+	if !strings.Contains(output.String(), "mag [--config PATH]") || strings.Contains(output.String(), "mag migrate") {
 		t.Fatalf("unexpected help: %s", output.String())
+	}
+}
+
+func TestStateMigrationCommandIsUnavailable(t *testing.T) {
+	var output bytes.Buffer
+	err := cli.Run(context.Background(), []string{"migrate"}, &output, &output)
+	if err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("expected unknown command, got %v", err)
 	}
 }
