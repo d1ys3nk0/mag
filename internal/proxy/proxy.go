@@ -127,20 +127,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var model string
 	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
-	if (route.Models != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
+	if (route.Models != nil || route.Local != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
 		if status := inspectRequest(r, route.Models, &model, compat || route.Local != nil); status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
-	}
-	if observed != nil {
-		observed.model = model
 	}
 	target := route.Target
 	endpoint, local := route.Local[model]
 	if route.Local != nil && !local && route.Select == nil {
 		http.Error(w, "mag: unknown model", http.StatusNotFound)
 		return
+	}
+	if observed != nil {
+		observed.model = model
 	}
 	compatStreamRequested := false
 	if compat {
@@ -164,7 +164,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target = endpoint.Target
 		if !endpoint.Unauthenticated {
 			if endpoint.Token == "" {
-				http.Error(w, "mag: missing upstream credential", 503)
+				http.Error(w, "mag: missing upstream credential", http.StatusServiceUnavailable)
 				return
 			}
 			auth.Set("Authorization", "Bearer "+endpoint.Token)

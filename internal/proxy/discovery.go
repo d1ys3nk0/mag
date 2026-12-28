@@ -76,9 +76,17 @@ func (h *handler) subscriptionCatalog(r *http.Request, route Route) []json.RawMe
 	}
 	var result struct {
 		Models []json.RawMessage `json:"models"`
+		Data   []json.RawMessage `json:"data"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&result) != nil {
 		return nil
+	}
+	// A plain OpenAI list has no Codex metadata. Supply a minimal
+	// entry without guessing a context window or reasoning levels.
+	for _, item := range result.Data {
+		if id, ok := fieldString(item, "id"); ok {
+			result.Models = append(result.Models, modelInfo(id, config.Model{Tools: true}, len(result.Models)))
+		}
 	}
 	seen := make(map[string]bool)
 	kept := result.Models[:0]
@@ -109,13 +117,16 @@ func modelInfo(id string, m config.Model, priority int) json.RawMessage {
 		shell = "unified_exec"
 	}
 	info := map[string]any{
-		"slug": id, "display_name": m.DisplayName, "context_window": m.ContextWindow,
+		"slug": id, "display_name": m.DisplayName,
 		"supported_reasoning_levels": levels, "shell_type": shell, "visibility": "list",
 		"supported_in_api": true, "priority": priority, "input_modalities": m.InputModalities,
 		"base_instructions":            "You are a coding assistant. Follow the user's instructions.",
 		"supports_reasoning_summaries": false, "support_verbosity": false,
 		"truncation_policy":            map[string]any{"mode": "tokens", "limit": 10000},
 		"supports_parallel_tool_calls": false, "experimental_supported_tools": []string{},
+	}
+	if m.ContextWindow > 0 {
+		info["context_window"] = m.ContextWindow
 	}
 	if m.DefaultReasoningEffort != "" {
 		info["default_reasoning_level"] = m.DefaultReasoningEffort

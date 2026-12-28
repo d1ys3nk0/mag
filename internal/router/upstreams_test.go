@@ -46,6 +46,10 @@ func TestMixedRouting(t *testing.T) {
 			t.Error("wrong credential")
 		}
 		if r.Method == "GET" {
+			if r.URL.RawQuery == "" {
+				io.WriteString(w, `{"data":[{"id":"other-gpt"},{"id":"hidden"}]}`)
+				return
+			}
 			if r.URL.Query().Get("client_version") != "test" {
 				t.Error("missing client version")
 			}
@@ -73,7 +77,7 @@ groups:
     subscriptions: [a,b]
     upstreams: [gpu]
     strategy: round-robin
-    models: {only: [gpt,local]}
+    models: {only: [gpt,other-gpt,local]}
   solo: {upstreams: [gpu], strategy: round-robin}
 `, local.URL)
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
@@ -87,7 +91,8 @@ groups:
 	for _, name := range []string{"a", "b"} {
 		reg.Subscriptions[name] = &subscription.Subscription{Client: &chatServer{fake{name}, chat.URL}}
 	}
-	h := proxy.NewRouter(router.New(cfg, reg).Resolve, "client")
+	var last metrics.Event
+	h := proxy.NewObservedRouter(router.New(cfg, reg).Resolve, "client", func(_ context.Context, e metrics.Event) { last = e })
 	send := func(method, path, payload string, want int) string {
 		t.Helper()
 		r := httptest.NewRequestWithContext(context.Background(), method, path, strings.NewReader(payload))
@@ -138,11 +143,15 @@ groups:
 	}
 	send("POST", "/mix/v1/responses", `{"model":"hidden"}`, 403)
 	send("POST", "/solo/v1/responses", `{"model":"unknown"}`, 404)
+	if last.Model != "_unknown" {
+		t.Errorf("rejected ID became a metrics label: %s", last.Model)
+	}
 	send("POST", "/solo/v1/responses", `{"model":"local","model":"gpt"}`, 400)
 	send("GET", "/mix/v1/responses", "", 405)
 	if len(calls) != 0 {
 		t.Fatal("rejected request was forwarded")
 	}
+	catalog("/mix/v1/models", "other-gpt,local")
 	chat.Close()
 	catalog("/mix/v1/models?client_version=test", "local")
 }
