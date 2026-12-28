@@ -63,6 +63,9 @@ func (r *Router) status(ctx context.Context, c provider.Client) (provider.Status
 func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	group, normalized, explicit := groupPath(path)
 	g, ok := r.cfg.Groups[group]
+	if explicit && ok && len(g.Upstreams) > 0 {
+		return r.upstreamRoute(group, g, method, normalized)
+	}
 	if !explicit || !ok || len(g.Subscriptions) == 0 {
 		return proxy.Route{}, http.StatusNotFound
 	}

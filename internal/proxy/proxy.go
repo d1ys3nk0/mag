@@ -41,6 +41,7 @@ func New(source Source, key string) http.Handler {
 
 // Route describes a validated route and its subscription selection.
 type Route struct {
+	Local map[string]Endpoint
 	// DeferredWebSocket permits canonical first-frame identity for a pooled upgrade.
 	DeferredWebSocket bool
 
@@ -120,17 +121,26 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			finish(outcome)
 		}()
 	}
-	target := route.Target
-	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
+	if route.Local != nil && route.Path == "/v1/models" {
+		h.discover(w, r, route)
 		return
 	}
+	var model string
 	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
 	if (route.Models != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
-		if status := inspectRequest(r, route.Models, observed, compat); status != 0 {
+		if status := inspectRequest(r, route.Models, &model, compat || route.Local != nil); status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
+	}
+	if observed != nil {
+		observed.model = model
+	}
+	target := route.Target
+	endpoint, local := route.Local[model]
+	if route.Local != nil && !local && route.Select == nil {
+		http.Error(w, "mag: unknown model", http.StatusNotFound)
+		return
 	}
 	compatStreamRequested := false
 	if compat {
@@ -146,11 +156,35 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.restrictedWebSocket(w, r, target, nil, nil, 0, route, true)
 		return
 	}
-	source, auth, generation, status := authorizeRoute(r.Context(), route, r.Header)
-	if status != 0 {
-		http.Error(w, http.StatusText(status), status)
+	var source Source
+	var generation uint64
+	var status int
+	auth := make(http.Header)
+	if local {
+		target = endpoint.Target
+		if !endpoint.Unauthenticated {
+			if endpoint.Token == "" {
+				http.Error(w, "mag: missing upstream credential", 503)
+				return
+			}
+			auth.Set("Authorization", "Bearer "+endpoint.Token)
+		}
+	} else {
+		source, auth, generation, status = authorizeRoute(r.Context(), route, r.Header)
+		if status == 0 && route.Local != nil {
+			target, status = source.Target(r.Method, route.Path)
+		}
+		if status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+	}
+
+	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
 		return
 	}
+
 	if (route.Models != nil || h.record != nil || route.BindWebSocketFrames) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
@@ -172,6 +206,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" || lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-mag-") || lower == "chatgpt-account-id" {
 					pr.Out.Header.Del(name)
 				}
+			}
+			if local {
+				pr.Out.URL.RawQuery = ""
+				pr.Out.Header = localHeaders(pr.Out.Header)
+				pr.Out.Trailer = nil
 			}
 			for name, values := range auth {
 				pr.Out.Header[name] = append([]string(nil), values...)
@@ -213,7 +252,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				upgraded = &upgradeBody{ReadWriteCloser: body}
 				response.Body = upgraded
 			}
-			if response.StatusCode == http.StatusUnauthorized {
+			if source != nil && response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
 			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
