@@ -121,6 +121,10 @@ func bearerAuthorized(r *http.Request, token string) bool {
 func (m *monitoringService) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/sessions", m.list)
+	// The dashboard requests this path before an operator selects a session.
+	mux.HandleFunc("GET /admin/sessions/{$}", func(w http.ResponseWriter, _ *http.Request) {
+		writeMonitoringJSON(w, struct{}{}, nil)
+	})
 	mux.HandleFunc("GET /admin/sessions/{id}", m.detail)
 	mux.HandleFunc("GET /admin/session-summary", m.summary)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -156,6 +156,9 @@ func TestMonitoringRunPersistsSessionAndSeparatesCredentials(t *testing.T) {
 		session.ModelUsage["partial"]["output_tokens"] != 3 || session.MissingUsage != 1 || session.UsageComplete {
 		t.Fatalf("wrong persisted session: %s", pageJSON)
 	}
+	if empty := request(admin, "GET", "http://unix/admin/sessions/", adminToken, "", "", 200); strings.TrimSpace(empty) != "{}" {
+		t.Fatalf("unexpected unselected session response: %s", empty)
+	}
 	detail := request(admin, "GET", "http://unix/admin/sessions/"+session.ID, adminToken, "", "", 200)
 	scrape := request(admin, "GET", "http://unix/metrics", scrapeToken, "", "", 200)
 	for _, want := range []string{
