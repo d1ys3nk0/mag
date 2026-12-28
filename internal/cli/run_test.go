@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/metrics"
+	"github.com/d1ys3nk0/mag/internal/policy"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 	"net"
@@ -221,5 +222,49 @@ func TestMetricsEnvironmentToken(t *testing.T) {
 	t.Setenv("MAG_TEST_METRICS_TOKEN", "")
 	if _, err := serveMetrics(t.Context(), cfg, reg, store); err == nil {
 		t.Fatal("accepted empty environment token")
+	}
+}
+
+func TestMixedGroupReadinessRequiresEligibleProvider(t *testing.T) {
+	upstreams := map[string]config.Upstream{"inference": {Models: map[string]config.Model{"qwen": {}}}}
+	chatGPTReady := map[string]bool{"chatgpt": true}
+	for _, tc := range []struct {
+		name                             string
+		models                           []policy.ModelPattern
+		localReady                       bool
+		wantReady                        bool
+		wantSubscriptions, wantUpstreams int
+	}{
+		{
+			name:   "unavailable local model only",
+			models: []policy.ModelPattern{{Literal: "qwen"}},
+		},
+		{
+			name:              "available GPT model only",
+			models:            []policy.ModelPattern{{Literal: "gpt"}},
+			localReady:        true,
+			wantReady:         true,
+			wantSubscriptions: 1,
+		},
+		{
+			name:              "both models permitted",
+			models:            []policy.ModelPattern{{Literal: "gpt"}, {Literal: "qwen"}},
+			localReady:        true,
+			wantReady:         true,
+			wantSubscriptions: 1,
+			wantUpstreams:     1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := config.Group{
+				Subscriptions: []string{"chatgpt"},
+				Upstreams:     []string{"inference"},
+				Models:        &policy.ModelPolicy{Only: tc.models},
+			}
+			report := statusForGroup("codex", group, upstreams, chatGPTReady, map[string]bool{"inference": tc.localReady})
+			if report.Ready != tc.wantReady || report.ReadySubscriptions != tc.wantSubscriptions || report.ReadyUpstreams != tc.wantUpstreams {
+				t.Fatalf("unexpected readiness: %+v", report)
+			}
+		})
 	}
 }

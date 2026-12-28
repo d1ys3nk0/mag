@@ -259,39 +259,7 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 		if name != "" && !slices.Contains(g.Subscriptions, name) && !slices.Contains(g.Upstreams, name) {
 			continue
 		}
-		r := groupReport{
-			Name: n, Strategy: g.Strategy, Models: g.Models,
-			Subscriptions: len(g.Subscriptions), Upstreams: len(g.Upstreams),
-		}
-		if g.Models == nil {
-			r.Models = "all"
-		} else {
-			r.ModelCount = len(g.Models.Only) + len(g.Models.Deny)
-		}
-		for _, s := range g.Subscriptions {
-			if ready[s] {
-				r.ReadySubscriptions++
-			}
-		}
-		if len(g.Subscriptions) == 0 {
-			r.ModelCount = 0
-		}
-		for _, upstream := range g.Upstreams {
-			allowed := false
-			for model := range cfg.Upstreams[upstream].Models {
-				if g.Models.Allows(model) {
-					allowed = true
-					if len(g.Subscriptions) == 0 {
-						r.ModelCount++
-					}
-				}
-			}
-			if allowed && upstreamReady[upstream] {
-				r.ReadyUpstreams++
-			}
-		}
-		r.Ready = r.ReadySubscriptions > 0 || r.ReadyUpstreams > 0
-		result.Groups = append(result.Groups, r)
+		result.Groups = append(result.Groups, statusForGroup(n, g, cfg.Upstreams, ready, upstreamReady))
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(result)
@@ -351,4 +319,43 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 		}
 	}
 	return nil
+}
+
+func statusForGroup(n string, g config.Group, upstreams map[string]config.Upstream, ready, upstreamReady map[string]bool) groupReport {
+	r := groupReport{
+		Name: n, Strategy: g.Strategy, Models: g.Models,
+		Subscriptions: len(g.Subscriptions), Upstreams: len(g.Upstreams),
+	}
+	if g.Models == nil {
+		r.Models = "all"
+	} else {
+		r.ModelCount = len(g.Models.Only) + len(g.Models.Deny)
+	}
+	allowedLocal := 0
+	for _, upstream := range g.Upstreams {
+		allowed := false
+		for model := range upstreams[upstream].Models {
+			if g.Models.Allows(model) {
+				allowed = true
+				allowedLocal++
+			}
+		}
+		if allowed && upstreamReady[upstream] {
+			r.ReadyUpstreams++
+		}
+	}
+	// In a mixed group, the validated literal allowlist assigns every ID not
+	// owned by a configured group upstream to the ChatGPT subscriptions.
+	if len(g.Upstreams) == 0 || (g.Models != nil && len(g.Models.Only) > allowedLocal) {
+		for _, s := range g.Subscriptions {
+			if ready[s] {
+				r.ReadySubscriptions++
+			}
+		}
+	}
+	if len(g.Subscriptions) == 0 {
+		r.ModelCount = allowedLocal
+	}
+	r.Ready = r.ReadySubscriptions > 0 || r.ReadyUpstreams > 0
+	return r
 }
