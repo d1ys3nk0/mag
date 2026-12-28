@@ -17,11 +17,6 @@ import (
 )
 
 type Store struct{ db *sql.DB }
-type state struct {
-	Sessions map[string]Session `json:"sessions"`
-	Seen     map[string]bool    `json:"seen"`
-	Snapshot Snapshot           `json:"snapshot"`
-}
 
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -44,33 +39,93 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(last_activity); CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, key_id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS aggregates (id TEXT PRIMARY KEY, anonymous INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS aggregates_anonymous ON aggregates(anonymous); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, alias TEXT NOT NULL)`); err != nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(last_activity); CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, key_id TEXT NOT NULL); CREATE INDEX IF NOT EXISTS seen_key ON seen(key_id); CREATE TABLE IF NOT EXISTS aggregates (id TEXT PRIMARY KEY, anonymous INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS aggregates_anonymous ON aggregates(anonymous); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, alias TEXT NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = migrateStarted(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &Store{db}, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
-func (s *Store) read() (state, error) {
-	st := state{Sessions: map[string]Session{}}
-	rows, err := s.db.Query(`SELECT id,data FROM sessions`)
+
+// migrateStarted adds a numeric time index while preserving existing session rows.
+func migrateStarted(db *sql.DB) error {
+	tx, err := db.Begin()
 	if err != nil {
-		return st, err
+		return err
 	}
-	defer rows.Close()
+	defer tx.Rollback()
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS history_meta (id INTEGER PRIMARY KEY); INSERT INTO history_meta(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET id=id`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	found := false
 	for rows.Next() {
-		var id string
-		var raw []byte
-		var v Session
-		if err = rows.Scan(&id, &raw); err != nil {
-			return st, err
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if err = rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
 		}
-		if err = json.Unmarshal(raw, &v); err != nil {
-			return st, err
+		if name == "started_ns" {
+			found = true
 		}
-		st.Sessions[id] = v
 	}
-	return st, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !found {
+		if _, err = tx.Exec(`ALTER TABLE sessions ADD COLUMN started_ns INTEGER`); err != nil {
+			return err
+		}
+		rows, err = tx.Query(`SELECT id,data FROM sessions`)
+		if err != nil {
+			return err
+		}
+		type item struct {
+			id    string
+			start int64
+		}
+		var items []item
+		for rows.Next() {
+			var i item
+			var raw []byte
+			var v Session
+			if err = rows.Scan(&i.id, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			if err = json.Unmarshal(raw, &v); err != nil {
+				rows.Close()
+				return err
+			}
+			i.start = v.Started.UnixNano()
+			items = append(items, i)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, i := range items {
+			if _, err = tx.Exec(`UPDATE sessions SET started_ns=? WHERE id=?`, i.start, i.id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS sessions_started ON sessions(started_ns); CREATE INDEX IF NOT EXISTS sessions_key ON sessions(json_extract(data,'$.key_id')); CREATE INDEX IF NOT EXISTS sessions_group ON sessions(json_extract(data,'$.group'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func id(parts ...string) string {
 	h := sha256.New()
@@ -205,9 +260,14 @@ func (s *Store) Record(e Event) error {
 	}
 	add(v.Usage, e.Usage)
 	v.TotalTokens = v.Usage["input_tokens"] + v.Usage["output_tokens"]
+	if _, ok := e.Usage["cached_input_tokens"]; ok {
+		if _, inputOK := e.Usage["input_tokens"]; inputOK {
+			v.CachedInputObserved++
+		}
+	}
 	v.UsageComplete = v.MissingUsage == 0
 	v.CachedInputShare = nil
-	if input, ok := v.Usage["input_tokens"]; ok && input > 0 {
+	if input, ok := v.Usage["input_tokens"]; ok && input > 0 && v.CachedInputObserved == v.Requests {
 		if cached, ok := v.Usage["cached_input_tokens"]; ok {
 			share := float64(cached) / float64(input)
 			v.CachedInputShare = &share
@@ -217,7 +277,7 @@ func (s *Store) Record(e Event) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO sessions(id,last_activity,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_activity=excluded.last_activity,data=excluded.data`, sid, v.LastActivity.UnixNano(), raw); err != nil {
+	if _, err = tx.Exec(`INSERT INTO sessions(id,last_activity,data,started_ns) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_activity=excluded.last_activity,data=excluded.data,started_ns=excluded.started_ns`, sid, v.LastActivity.UnixNano(), raw, v.Started.UnixNano()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -305,81 +365,45 @@ func (s *Store) Detail(id string) (*Session, error) {
 	}
 	return &v, nil
 }
-func match(v Session, o ListOptions) bool {
-	if o.KeyID != "" && v.KeyID != o.KeyID || o.Group != "" && v.Group != o.Group || !o.Since.IsZero() && v.Started.Before(o.Since) || !o.Until.IsZero() && !v.Started.Before(o.Until) {
-		return false
-	}
-	if o.Search != "" && !strings.Contains(strings.ToLower(v.Title), strings.ToLower(o.Search)) {
-		return false
+
+// sessionFilter builds only fixed SQL fragments; all user values remain parameters.
+func sessionFilter(o ListOptions) (string, []any) {
+	parts := []string{"1=1"}
+	var args []any
+	for _, v := range []struct{ value, expr string }{{o.KeyID, "json_extract(data,'$.key_id')"}, {o.Group, "json_extract(data,'$.group')"}} {
+		if v.value != "" {
+			parts = append(parts, v.expr+" = ?")
+			args = append(args, v.value)
+		}
 	}
 	if o.Model != "" {
-		for _, m := range v.Models {
-			if m == o.Model {
-				return true
-			}
-		}
-		return false
+		parts = append(parts, "EXISTS (SELECT 1 FROM json_each(sessions.data, '$.models') WHERE value = ?)")
+		args = append(args, o.Model)
 	}
-	return true
+	if !o.Since.IsZero() {
+		parts = append(parts, "started_ns >= ?")
+		args = append(args, o.Since.UnixNano())
+	}
+	if !o.Until.IsZero() {
+		parts = append(parts, "started_ns < ?")
+		args = append(args, o.Until.UnixNano())
+	}
+	return strings.Join(parts, " AND "), args
 }
 func (s *Store) List(o ListOptions) (Page, error) {
-	st, err := s.read()
 	p := Page{Sessions: []Session{}}
-	if err != nil {
-		return p, err
+	where, args := sessionFilter(o)
+	sortExpr := map[string]string{"started": "started_ns", "last_activity": "last_activity", "first_input": "coalesce(json_extract(data,'$.first_input'),0)", "total_tokens": "coalesce(json_extract(data,'$.total_tokens'),0)", "title": "json_extract(data,'$.title')", "key_id": "json_extract(data,'$.key_id')"}[o.Sort]
+	if sortExpr == "" {
+		sortExpr = "last_activity"
 	}
-	for _, v := range st.Sessions {
-		if match(v, o) {
-			p.Sessions = append(p.Sessions, v)
-		}
+	direction := " ASC"
+	if o.Desc {
+		direction = " DESC"
 	}
-	sort.Slice(p.Sessions, func(i, j int) bool {
-		a, b := p.Sessions[i], p.Sessions[j]
-		var c int
-		switch o.Sort {
-		case "started":
-			c = a.Started.Compare(b.Started)
-		case "title":
-			c = strings.Compare(a.Title, b.Title)
-		case "key_id":
-			c = strings.Compare(a.KeyID, b.KeyID)
-		case "first_input":
-			var x, y uint64
-			if a.FirstInput != nil {
-				x = *a.FirstInput
-			}
-			if b.FirstInput != nil {
-				y = *b.FirstInput
-			}
-			if x < y {
-				c = -1
-			} else if x > y {
-				c = 1
-			}
-		case "total_tokens":
-			x, y := a.Usage["input_tokens"]+a.Usage["output_tokens"], b.Usage["input_tokens"]+b.Usage["output_tokens"]
-			if x < y {
-				c = -1
-			} else if x > y {
-				c = 1
-			}
-		default:
-			c = a.LastActivity.Compare(b.LastActivity)
-		}
-		if c == 0 {
-			c = strings.Compare(a.ID, b.ID)
-		}
-		if o.Desc {
-			return c > 0
-		}
-		return c < 0
-	})
-	p.Total = len(p.Sessions)
+	order := sortExpr + direction + ", id" + direction
 	if o.Offset < 0 {
 		o.Offset = 0
-	}
-	if o.Offset > p.Total {
-		o.Offset = p.Total
 	}
 	if o.Limit <= 0 {
 		o.Limit = 50
@@ -387,15 +411,68 @@ func (s *Store) List(o ListOptions) (Page, error) {
 	if o.Limit > 500 {
 		o.Limit = 500
 	}
-	end := o.Offset + o.Limit
-	if end > p.Total {
-		end = p.Total
+	if o.Search == "" {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE `+where, args...).Scan(&p.Total); err != nil {
+			return p, err
+		}
+		params := append(append([]any{}, args...), o.Limit, o.Offset)
+		rows, err := s.db.Query(`SELECT data FROM sessions WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`, params...)
+		if err != nil {
+			return p, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw []byte
+			var v Session
+			if err = rows.Scan(&raw); err != nil {
+				return p, err
+			}
+			if err = json.Unmarshal(raw, &v); err != nil {
+				return p, err
+			}
+			p.Sessions = append(p.Sessions, v)
+		}
+		return p, rows.Err()
 	}
-	p.Sessions = p.Sessions[o.Offset:end]
+	// Go's Unicode case folding matches the original search contract. Fetch only
+	// ordered identifiers and titles when searching; load payloads for one page.
+	rows, err := s.db.Query(`SELECT id,json_extract(data,'$.title') FROM sessions WHERE `+where+` ORDER BY `+order, args...)
+	if err != nil {
+		return p, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id, title string
+		if err = rows.Scan(&id, &title); err != nil {
+			rows.Close()
+			return p, err
+		}
+		if strings.Contains(strings.ToLower(title), strings.ToLower(o.Search)) {
+			if p.Total >= o.Offset && len(ids) < o.Limit {
+				ids = append(ids, id)
+			}
+			p.Total++
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return p, err
+	}
+	for _, id := range ids {
+		v, err := s.Detail(id)
+		if err != nil {
+			return p, err
+		}
+		if v != nil {
+			p.Sessions = append(p.Sessions, *v)
+		}
+	}
 	return p, nil
 }
 func (s *Store) Summary(o SummaryOptions) (Summary, error) {
-	st, err := s.read()
+	where, args := sessionFilter(ListOptions{KeyID: o.KeyID, Group: o.Group, Model: o.Model, Since: o.Since, Until: o.Until})
+	rows, err := s.db.Query(`SELECT json_extract(data,'$.key_id'),json_extract(data,'$.context') FROM sessions WHERE `+where, args...)
 	var result Summary
 	services := map[string][]int64{}
 	mcps := map[string][]int64{}
@@ -403,24 +480,36 @@ func (s *Store) Summary(o SummaryOptions) (Summary, error) {
 	uncertainGroups := map[string]*KeySummary{}
 	uncertainServices := map[string][]int64{}
 	uncertainMCP := map[string][]int64{}
-	result.Uncertain = &Cohort{}
+	result.Keys = []KeySummary{}
+	result.Uncertain = &Cohort{Keys: []KeySummary{}}
 	if err != nil {
 		return result, err
 	}
-	for _, v := range st.Sessions {
-		if !match(v, ListOptions{KeyID: o.KeyID, Group: o.Group, Model: o.Model, Since: o.Since, Until: o.Until}) {
-			continue
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var raw sql.NullString
+		if err = rows.Scan(&key, &raw); err != nil {
+			return result, err
+		}
+		var c *Context
+		if raw.Valid && raw.String != "null" {
+			if err = json.Unmarshal([]byte(raw.String), &c); err != nil {
+				return result, err
+			}
 		}
 		result.Sessions++
-		c := v.Context
+		if c != nil && (c.Partial || c.Base == nil || c.Developer == nil || c.Tools == nil) {
+			result.Partial++
+		}
 		if c == nil || c.Start == "" || c.Start == "unknown" || c.Start == "uncertain" {
 			result.UnknownStart++
 			if c != nil && !c.Partial && c.Base != nil && c.Developer != nil && c.Tools != nil {
 				sum := *c.Base + *c.Developer + *c.Tools
-				g := uncertainGroups[v.KeyID]
+				g := uncertainGroups[key]
 				if g == nil {
-					g = &KeySummary{KeyID: v.KeyID}
-					uncertainGroups[v.KeyID] = g
+					g = &KeySummary{KeyID: key}
+					uncertainGroups[key] = g
 				}
 				g.Diagnosed++
 				result.Uncertain.Diagnosed++
@@ -428,9 +517,9 @@ func (s *Store) Summary(o SummaryOptions) (Summary, error) {
 					g.Overloaded++
 					result.Uncertain.Overloaded++
 				}
-				uncertainServices[v.KeyID] = append(uncertainServices[v.KeyID], sum)
+				uncertainServices[key] = append(uncertainServices[key], sum)
 				if c.MCP != nil {
-					uncertainMCP[v.KeyID] = append(uncertainMCP[v.KeyID], *c.MCP)
+					uncertainMCP[key] = append(uncertainMCP[key], *c.MCP)
 				}
 			}
 			continue
@@ -440,14 +529,13 @@ func (s *Store) Summary(o SummaryOptions) (Summary, error) {
 			continue
 		}
 		if c.Partial || c.Base == nil || c.Developer == nil || c.Tools == nil {
-			result.Partial++
 			continue
 		}
 		result.Diagnosed++
-		group := groups[v.KeyID]
+		group := groups[key]
 		if group == nil {
-			group = &KeySummary{KeyID: v.KeyID}
-			groups[v.KeyID] = group
+			group = &KeySummary{KeyID: key}
+			groups[key] = group
 		}
 		group.Diagnosed++
 		sum := *c.Base + *c.Developer + *c.Tools
@@ -455,10 +543,13 @@ func (s *Store) Summary(o SummaryOptions) (Summary, error) {
 			result.Overloaded++
 			group.Overloaded++
 		}
-		services[v.KeyID] = append(services[v.KeyID], sum)
+		services[key] = append(services[key], sum)
 		if c.MCP != nil {
-			mcps[v.KeyID] = append(mcps[v.KeyID], *c.MCP)
+			mcps[key] = append(mcps[key], *c.MCP)
 		}
+	}
+	if err = rows.Err(); err != nil {
+		return result, err
 	}
 	for key, group := range groups {
 		group.MedianService = median(services[key])

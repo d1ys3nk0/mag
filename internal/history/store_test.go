@@ -1,6 +1,10 @@
 package history
 
 import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,5 +131,107 @@ func TestUncertainCohortAndKnownUsage(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("permissions: %v", info.Mode())
+	}
+}
+
+func TestSummaryCountsPartialAcrossStartCohorts(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, c := range []*Context{{Start: "uncertain", Partial: true}, {Start: "continuation", Partial: true}, nil} {
+		if err := s.Record(Event{KeyID: "k", Group: "g", ChatID: fmt.Sprint(i), Model: "m", Started: time.Now(), Context: c}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum, err := s.Summary(SummaryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Partial != 2 || sum.UnknownStart != 2 || sum.Continuation != 1 {
+		t.Fatalf("summary: %+v", sum)
+	}
+	data, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte(`"keys":[]`)) != 2 {
+		t.Fatalf("empty keys: %s", data)
+	}
+}
+
+func TestListFiltersSortsAndPages(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, title := range []string{"Альфа", "Бета", "гамма"} {
+		if err := s.Record(Event{KeyID: "k", Group: "g", ChatID: fmt.Sprint(i), Title: title, Model: "m", Started: start.Add(time.Duration(i) * time.Second), Usage: map[string]uint64{"input_tokens": uint64(10 + i), "output_tokens": 2}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.List(ListOptions{KeyID: "k", Group: "g", Model: "m", Since: start.Add(time.Second), Sort: "started", Desc: true, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Total != 2 || len(p.Sessions) != 1 || p.Sessions[0].Title != "гамма" {
+		t.Fatalf("page: %+v", p)
+	}
+	p, err = s.List(ListOptions{Search: "АЛЬФ", Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Total != 1 || p.Sessions[0].Title != "Альфа" {
+		t.Fatalf("unicode search: %+v", p)
+	}
+}
+
+func TestCacheShareRequiresAllRequestsToReportCachedInput(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, usage := range []map[string]uint64{{"input_tokens": 100, "output_tokens": 2, "cached_input_tokens": 50}, {"input_tokens": 100, "output_tokens": 2}} {
+		if err := s.Record(Event{KeyID: "k", Group: "g", ChatID: "c", Model: "m", Started: time.Now().Add(time.Duration(i) * time.Second), Usage: usage}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.List(ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Sessions[0].CachedInputShare != nil {
+		t.Fatalf("incomplete cached input share: %+v", p.Sessions[0])
+	}
+}
+
+func TestExistingSessionsMigrateForTimeFiltering(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "usage-sessions.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL, data BLOB NOT NULL); INSERT INTO sessions VALUES ('old',1,?)`, []byte(`{"id":"old","key_id":"k","group":"g","title":"old","models":["m"],"started":"2026-01-02T00:00:00Z","last_activity":"2026-01-02T00:00:00Z","usage":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, err := s.List(ListOptions{Since: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Total != 1 || p.Sessions[0].ID != "old" {
+		t.Fatalf("migrated page: %+v", p)
 	}
 }
