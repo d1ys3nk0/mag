@@ -98,12 +98,12 @@ func TestMetricsUnixSocketRequiresTokenAndServesPrivately(t *testing.T) {
 	}
 	defer store.Close()
 	cfg := config.Metrics{Listen: "unix://" + path}
-	if stop, err := serveMetrics(context.Background(), cfg, reg, store); err == nil {
+	if stop, err := serveMetrics(context.Background(), cfg, reg, store, nil); err == nil {
 		stop()
 		t.Fatal("missing token accepted")
 	}
 	cfg.BearerTokenFile = tokenPath
-	stop, err := serveMetrics(context.Background(), cfg, reg, store)
+	stop, err := serveMetrics(context.Background(), cfg, reg, store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestMetricsUnixSocketRequiresTokenAndServesPrivately(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authenticated status: %d", resp.StatusCode)
 	}
-	if duplicate, err := serveMetrics(context.Background(), cfg, reg, store); err == nil {
+	if duplicate, err := serveMetrics(context.Background(), cfg, reg, store, nil); err == nil {
 		duplicate()
 		t.Fatal("active socket replaced")
 	}
@@ -191,7 +191,7 @@ func TestMetricsEnvironmentToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	stop, err := serveMetrics(t.Context(), cfg, reg, store)
+	stop, err := serveMetrics(t.Context(), cfg, reg, store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestMetricsEnvironmentToken(t *testing.T) {
 	stop()
 	stop = nil
 	t.Setenv("MAG_TEST_METRICS_TOKEN", "")
-	if _, err := serveMetrics(t.Context(), cfg, reg, store); err == nil {
+	if _, err := serveMetrics(t.Context(), cfg, reg, store, nil); err == nil {
 		t.Fatal("accepted empty environment token")
 	}
 }

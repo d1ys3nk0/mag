@@ -29,6 +29,7 @@ type handler struct {
 	key       string
 	transport *http.Transport
 	record    Recorder
+	monitor   bool
 }
 
 // New creates a proxy. A non-empty key requires incoming bearer authentication.
@@ -61,7 +62,16 @@ func NewRouter(resolve Resolve, key string) http.Handler {
 }
 
 func NewObservedRouter(resolve Resolve, key string, record Recorder) http.Handler {
-	return &handler{resolve: resolve, key: key, record: record, transport: &http.Transport{
+	return newRouter(resolve, key, record, false)
+}
+
+// NewMonitoredRouter includes generation metadata in the recorded events.
+func NewMonitoredRouter(resolve Resolve, record Recorder) http.Handler {
+	return newRouter(resolve, "", record, true)
+}
+
+func newRouter(resolve Resolve, key string, record Recorder, monitor bool) http.Handler {
+	return &handler{resolve: resolve, key: key, record: record, monitor: monitor, transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -103,8 +113,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var observed *turn
 	var body *observedBody
 	var recorded bool
+	var capture *capturedRequest
+	var session sessionObservation
 	finish := func(outcome string) {
 		if !recorded {
+			if capture != nil {
+				metadata := session.parse(capture.payload())
+				if !metadata.warmup {
+					observed.session = &metadata.Session
+				}
+			}
 			observed.finish(r.Context(), h.record, "http", outcome)
 			recorded = true
 		}
@@ -188,6 +206,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (route.Models != nil || h.record != nil || route.BindWebSocketFrames) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
+	}
+	if h.monitor && observed != nil && route.Path == "/v1/responses" {
+		session = observeSession(r)
+		capture = captureRequest(r)
 	}
 	var upgraded *upgradeBody
 	p := &httputil.ReverseProxy{

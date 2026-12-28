@@ -14,6 +14,7 @@ import (
 )
 
 type Config struct {
+	Monitoring    *Monitoring             `yaml:"monitoring" json:"monitoring,omitempty"`
 	Metrics       Metrics                 `yaml:"metrics" json:"metrics"`
 	Server        Server                  `yaml:"server" json:"server"`
 	Subscriptions map[string]Subscription `yaml:"subscriptions" json:"subscriptions"`
@@ -28,6 +29,12 @@ type Metrics struct {
 	Listen          string `yaml:"listen" json:"listen"`
 	BearerTokenEnv  string `yaml:"bearer_token_env" json:"bearer_token_env,omitempty"`
 	BearerTokenFile string `yaml:"bearer_token_file" json:"bearer_token_file,omitempty"`
+}
+
+type Monitoring struct {
+	AdminTokenEnv  string `yaml:"admin_token_env" json:"admin_token_env,omitempty"`
+	AdminTokenFile string `yaml:"admin_token_file" json:"admin_token_file,omitempty"`
+	RetentionDays  int    `yaml:"retention_days" json:"retention_days"`
 }
 
 type Subscription struct {
@@ -114,6 +121,20 @@ func Load(path string) (*Config, error) {
 	}
 	if err := secret.Validate(c.Metrics.BearerTokenEnv, c.Metrics.BearerTokenFile); err != nil {
 		return nil, fmt.Errorf("metrics bearer token: %w", err)
+	}
+	if m := c.Monitoring; m != nil {
+		if c.Metrics.Listen == "" {
+			return nil, fmt.Errorf("monitoring requires metrics.listen")
+		}
+		if err := secret.Validate(m.AdminTokenEnv, m.AdminTokenFile); err != nil {
+			return nil, fmt.Errorf("monitoring admin token: %w", err)
+		}
+		if m.AdminTokenEnv == "" && m.AdminTokenFile == "" {
+			return nil, fmt.Errorf("monitoring requires an admin token source")
+		}
+		if m.RetentionDays < 0 || m.RetentionDays > 36500 {
+			return nil, fmt.Errorf("monitoring.retention_days must be between 0 and 36500")
+		}
 	}
 	if len(c.Groups) == 0 {
 		return nil, fmt.Errorf("groups must not be empty")

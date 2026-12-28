@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/d1ys3nk0/mag/internal/contextusage"
 	"github.com/d1ys3nk0/mag/internal/metrics"
 )
 
@@ -26,6 +27,7 @@ type turn struct {
 	model   string
 	usage   map[string]uint64
 	outcome string
+	session *metrics.Session
 }
 
 type usageEnvelope struct {
@@ -103,7 +105,10 @@ func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback str
 	if t.outcome == "" {
 		t.outcome = fallback
 	}
-	rec(ctx, metrics.Event{Model: t.model, Transport: transport, Outcome: t.outcome,
+	if t.session != nil {
+		t.session.Started = t.start
+	}
+	rec(ctx, metrics.Event{Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
 		Usage: t.usage, Duration: time.Since(t.start), FirstToken: t.first})
 }
 
@@ -220,9 +225,19 @@ func (b *observedBody) observeJSON() {
 type wsTurn struct {
 	turn
 	responseID string
+	warmup     *contextusage.Context
+	chatID     string
+}
+
+type warmupContext struct {
+	responseID, chatID string
+	context            *contextusage.Context
 }
 
 type wsObservation struct {
+	metadata    *sessionObservation
+	warmups     [64]warmupContext
+	warmupNext  int
 	settled     [64]string
 	settledNext int
 	mu          sync.Mutex
@@ -251,7 +266,26 @@ func (s *wsObservation) start(payload []byte) bool {
 	if !listedModel(s.models, model) {
 		model = ""
 	}
-	s.pending = append(s.pending, &wsTurn{turn: turn{start: time.Now(), model: model}})
+	t := &wsTurn{turn: turn{start: time.Now(), model: model}}
+	if s.metadata != nil {
+		metadata := s.metadata.parse(payload)
+		if metadata.warmup {
+			t.warmup, t.chatID = metadata.Context, metadata.ChatID
+		} else {
+			for _, warmup := range s.warmups {
+				if metadata.previous != "" && warmup.responseID == metadata.previous && warmup.chatID == metadata.ChatID {
+					metadata.Context = contextusage.Inherit(metadata.Context, warmup.context)
+					// The predecessor is a warmup, so it alone is no evidence of a prior generation.
+					if metadata.Context != nil && !metadata.continuation {
+						metadata.Context.Start = warmup.context.Start
+					}
+					break
+				}
+			}
+			t.session = &metadata.Session
+		}
+	}
+	s.pending = append(s.pending, t)
 	return true
 }
 
@@ -302,6 +336,10 @@ func (s *wsObservation) observe(payload []byte) {
 	}
 	if t.observe(event) {
 		if id != "" {
+			if t.warmup != nil && t.outcome == "success" {
+				s.warmups[s.warmupNext] = warmupContext{responseID: id, chatID: t.chatID, context: t.warmup}
+				s.warmupNext = (s.warmupNext + 1) % len(s.warmups)
+			}
 			s.settled[s.settledNext] = id
 			s.settledNext = (s.settledNext + 1) % len(s.settled)
 		}

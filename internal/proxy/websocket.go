@@ -22,6 +22,10 @@ const deferredFrameTimeout = 5 * time.Second
 func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, auth http.Header, source Source, generation uint64, route Route, deferred bool) {
 	models := route.Models
 	observation := &wsObservation{ctx: r.Context(), record: h.record, models: models}
+	if h.monitor {
+		metadata := observeSession(r)
+		observation.metadata = &metadata
+	}
 	outcome := "error"
 	connected := false
 	connect := func() {

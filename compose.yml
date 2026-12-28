@@ -10,6 +10,7 @@ services:
       - MAG_UPSTREAM_PRIMARY_KEY
       - MAG_UPSTREAM_SECONDARY_KEY
       - MAG_METRICS_TOKEN
+      - MAG_MONITORING_ADMIN_TOKEN
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

@@ -162,6 +162,10 @@ func validateSecretReferences(root *yaml.Node) error {
 			Env  yaml.Node `yaml:"bearer_token_env"`
 			File yaml.Node `yaml:"bearer_token_file"`
 		} `yaml:"metrics"`
+		Monitoring struct {
+			Env  yaml.Node `yaml:"admin_token_env"`
+			File yaml.Node `yaml:"admin_token_file"`
+		} `yaml:"monitoring"`
 		Upstreams map[string]struct {
 			Env  yaml.Node `yaml:"api_key_env"`
 			File yaml.Node `yaml:"api_key_file"`
@@ -175,6 +179,12 @@ func validateSecretReferences(root *yaml.Node) error {
 	}
 	if err := validateReference(refs.Metrics.File, "bearer_token_file"); err != nil {
 		return fmt.Errorf("metrics: %w", err)
+	}
+	if err := validateReference(refs.Monitoring.Env, "admin_token_env"); err != nil {
+		return fmt.Errorf("monitoring: %w", err)
+	}
+	if err := validateReference(refs.Monitoring.File, "admin_token_file"); err != nil {
+		return fmt.Errorf("monitoring: %w", err)
 	}
 	for name, sources := range refs.Upstreams {
 		if err := validateReference(sources.Env, "api_key_env"); err != nil {

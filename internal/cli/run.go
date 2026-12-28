@@ -52,21 +52,36 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
-	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
-		return routes.AdmitKey(keys, w, req)
-	}, proxy.NewObservedRouter(routes.Resolve, "", func(ctx context.Context, event metrics.Event) {
+	monitor, err := startMonitoring(runCtx, m.Root(), cfg.Monitoring, diagnostics)
+	if err != nil {
+		return err
+	}
+	if monitor != nil {
+		defer monitor.close()
+	}
+	record := func(ctx context.Context, event metrics.Event) {
 		key := router.AuthenticatedKey(ctx)
 		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: key.OwnerID, Service: key.Service}
 		if err := totals.Record(event); err != nil {
 			reporter.persistenceFailure()
 		}
-	}))
+		if monitor != nil && event.Session != nil {
+			monitor.record(event)
+		}
+	}
+	forward := proxy.NewObservedRouter(routes.Resolve, "", record)
+	if monitor != nil {
+		forward = proxy.NewMonitoredRouter(routes.Resolve, record)
+	}
+	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
+		return routes.AdmitKey(keys, w, req)
+	}, forward)
 	control, err := keys.StartControl(admission.revoke)
 	if err != nil {
 		return fmt.Errorf("start mandatory local key control: %w", err)
 	}
 	defer control.Close()
-	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals)
+	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals, monitor)
 	if err != nil {
 		return err
 	}
@@ -78,7 +93,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }
 
-func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store) (func(), error) {
+func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store, monitor *monitoringService) (func(), error) {
 	if cfg.Listen == "" {
 		if cfg.BearerTokenFile != "" || cfg.BearerTokenEnv != "" {
 			return nil, errors.New("metrics bearer token source requires metrics.listen")
@@ -112,6 +127,9 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 	} else if ip := net.ParseIP(host); network == "unix" || ip == nil || !ip.IsLoopback() {
 		return nil, errors.New("non-loopback metrics listener requires metrics.bearer_token_env or metrics.bearer_token_file")
 	}
+	if monitor != nil && subtle.ConstantTimeCompare([]byte(token), []byte(monitor.token)) == 1 {
+		return nil, errors.New("metrics and monitoring must use distinct bearer tokens")
+	}
 	listener, cleanup, err := listenMetrics(network, address)
 	if err != nil {
 		return nil, fmt.Errorf("listen for metrics: %w", err)
@@ -125,14 +143,20 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		if token == "" {
 			return true
 		}
-		values := r.Header.Values("Authorization")
-		if len(values) != 1 {
-			return false
-		}
-		scheme, received, ok := strings.Cut(values[0], " ")
-		return ok && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare([]byte(received), []byte(token)) == 1
+		return bearerAuthorized(r, token)
 	}
-	server := &http.Server{Handler: metrics.Handler(store, collection, authorize), ReadHeaderTimeout: 5 * time.Second,
+	var extra func(io.Writer)
+	if monitor != nil {
+		extra = monitor.writeMetrics
+	}
+	handler := metrics.Handler(store, collection, authorize, extra)
+	if monitor != nil {
+		mux := http.NewServeMux()
+		mux.Handle("/admin/", monitor.handler())
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = server.Serve(listener) }()

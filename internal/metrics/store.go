@@ -15,11 +15,20 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/d1ys3nk0/mag/internal/contextusage"
+	"github.com/d1ys3nk0/mag/internal/history"
 )
 
 type Identity struct {
 	KeyID, Alias, Owner string
 	Service             bool
+}
+
+type Session struct {
+	Group, ChatID, Title string
+	Context              *contextusage.Context
+	Started              time.Time
 }
 
 type Event struct {
@@ -28,6 +37,7 @@ type Event struct {
 	Connection                bool
 	Usage                     map[string]uint64
 	Duration, FirstToken      time.Duration
+	Session                   *Session
 }
 
 type series struct {
@@ -302,4 +312,36 @@ func sample(w io.Writer, name, value string, labels map[string]string) {
 		fmt.Fprint(w, "}")
 	}
 	fmt.Fprintf(w, " %s\n", value)
+}
+
+// WriteSessionMetrics exposes lifetime monitoring aggregates without chat labels.
+func WriteSessionMetrics(w io.Writer, snapshot history.Snapshot, failures uint64) {
+	for _, name := range []string{"mag_key_sessions_total", "mag_key_unattributed_requests_total",
+		"mag_key_unattributed_tokens_total", "mag_key_unattributed_usage_missing_total", "mag_session_persistence_errors_total"} {
+		fmt.Fprintf(w, "# TYPE %s counter\n", name)
+	}
+	sample(w, "mag_session_persistence_errors_total", strconv.FormatUint(failures, 10), nil)
+	for key, count := range snapshot.SessionsByKey {
+		sample(w, "mag_key_sessions_total", strconv.FormatUint(count, 10),
+			map[string]string{"key_id": key, "key_alias": snapshot.Keys[key]})
+	}
+	type dimension struct{ key, model string }
+	anonymous := make(map[dimension]totals)
+	for _, row := range snapshot.Aggregates {
+		if row.Anonymous {
+			d := dimension{row.KeyID, row.Model}
+			total := anonymous[d]
+			total.merge(totals{Requests: row.Requests, Missing: row.MissingUsage, Tokens: row.Usage})
+			anonymous[d] = total
+		}
+	}
+	for d, t := range anonymous {
+		labels := map[string]string{"key_id": d.key, "key_alias": snapshot.Keys[d.key], "model": d.model}
+		sample(w, "mag_key_unattributed_requests_total", strconv.FormatUint(t.Requests, 10), labels)
+		sample(w, "mag_key_unattributed_usage_missing_total", strconv.FormatUint(t.Missing, 10), labels)
+		for kind, count := range t.Tokens {
+			labels["token_kind"] = strings.TrimSuffix(kind, "_tokens")
+			sample(w, "mag_key_unattributed_tokens_total", strconv.FormatUint(count, 10), labels)
+		}
+	}
 }

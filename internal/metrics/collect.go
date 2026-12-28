@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -84,7 +85,7 @@ func (state *snapshot) update(reading provider.UsageReading) {
 	}
 }
 
-func Handler(store *Store, collection *Collection, authorize func(*http.Request) bool) http.Handler {
+func Handler(store *Store, collection *Collection, authorize func(*http.Request) bool, additional func(io.Writer)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		if !authorize(r) {
@@ -92,6 +93,9 @@ func Handler(store *Store, collection *Collection, authorize func(*http.Request)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if additional != nil {
+			additional(w)
+		}
 		store.write(w)
 		collection.write(w)
 	})

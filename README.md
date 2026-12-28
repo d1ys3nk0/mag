@@ -201,6 +201,14 @@ docker compose exec -T mag /mag keys revoke ID
 
 For backup, stop MAG, save the whole data directory in encrypted storage with ownership and permissions, then restart it. For restore, stop every instance using those sessions before restoring. An old backup can contain a refresh token that has since rotated and require a new login.
 
+## Monitor inference sessions
+
+Enable `monitoring` on the private metrics listener to keep session and token
+history in SQLite. Grafana can show usage by MAG key and model, and administrators
+can inspect session titles, first-generation input and available estimates of
+Codex context components. See [MAG metrics and session monitoring](METRICS.md)
+for configuration, access controls and dashboard imports.
+
 ## Client authentication and storage
 
 Every client request requires a scoped MAG key for its URL group. To upgrade an existing MAG configuration, remove the `server.auth` block and the old shared token from the service environment. Keep the existing state directory, subscription definitions and group names. Issue a new key with `mag keys create`, configure the client to use that key and change bare `/v1` URLs to `/default/v1`. Existing ChatGPT sign-ins continue to work. A separate LiteLLM service key should be scoped to its own configured group.

@@ -42,7 +42,7 @@ func TestScrapeUsesCachedSnapshotsAndIsolatesSubscriptionFailure(t *testing.T) {
 		"primary": {Samples: []provider.UsageSample{{Name: "credits_balance", Value: 0}}, Finished: time.Now()},
 	})
 	defer stop()
-	h := Handler(store, collection, func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer fixture" })
+	h := Handler(store, collection, func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer fixture" }, nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if w.Code != http.StatusUnauthorized {
