@@ -48,7 +48,33 @@ func probeUpstreamModels(ctx context.Context, upstream config.Upstream) error {
 	if err != nil {
 		return errors.New("invalid upstream model-list URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("models").String(), nil)
+	catalogs := make(map[string][]string)
+	for name, model := range upstream.Models {
+		kind := model.Type
+		if kind == "" {
+			kind = "chat"
+		}
+		path := upstream.ModelCatalogs[kind]
+		if path == "" {
+			path = "models"
+		}
+		catalogs[path] = append(catalogs[path], name)
+	}
+	paths := make([]string, 0, len(catalogs))
+	for path := range catalogs {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		if err := probeModelCatalog(ctx, base.JoinPath(path).String(), upstream, catalogs[path]); err != nil {
+			return fmt.Errorf("model catalog %q: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func probeModelCatalog(ctx context.Context, catalogURL string, upstream config.Upstream, configured []string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, catalogURL, nil)
 	if err != nil {
 		return errors.New("invalid upstream model-list URL")
 	}
@@ -84,7 +110,7 @@ func probeUpstreamModels(ctx context.Context, upstream config.Upstream) error {
 	for _, item := range catalog.Data {
 		models[item.ID] = true
 	}
-	for name := range upstream.Models {
+	for _, name := range configured {
 		if !models[name] {
 			return errors.New("upstream model list is missing configured models")
 		}

@@ -29,6 +29,21 @@ func TestLoadDefaultsAndModelPolicy(t *testing.T) {
 	}
 }
 
+func TestRejectsUnsafeModelCatalogPaths(t *testing.T) {
+	for _, catalog := range []string{"https://other.example/models", "../models", "/models", "models?x=1", "models/%2e%2e"} {
+		t.Run(catalog, func(t *testing.T) {
+			data := "upstreams:\n  inference:\n    provider: openai-compatible\n    base_url: https://example.com/v1\n    unauthenticated: true\n    model_catalogs: {embedding: '" + catalog + "'}\n    models:\n      embed: {type: embedding}\ngroups:\n  local: {strategy: round-robin, upstreams: [inference]}\n"
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Load(path); err == nil {
+				t.Fatal("unsafe catalog path accepted")
+			}
+		})
+	}
+}
+
 func TestRejectsInvalidModelsWithGroupContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	data := []byte("subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  work:\n    subscriptions: [main]\n    strategy: round-robin\n    models:\n      only: [{regex: '['}]\n")

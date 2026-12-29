@@ -13,13 +13,14 @@ import (
 )
 
 type Upstream struct {
-	Provider        string           `yaml:"provider" json:"provider"`
-	BaseURL         string           `yaml:"base_url" json:"base_url"`
-	APIKeyEnv       string           `yaml:"api_key_env" json:"api_key_env,omitempty"`
-	APIKeyFile      string           `yaml:"api_key_file" json:"api_key_file,omitempty"`
-	Unauthenticated bool             `yaml:"unauthenticated" json:"unauthenticated,omitempty"`
-	WireAPI         string           `yaml:"wire_api" json:"wire_api"`
-	Models          map[string]Model `yaml:"models" json:"models"`
+	Provider        string            `yaml:"provider" json:"provider"`
+	BaseURL         string            `yaml:"base_url" json:"base_url"`
+	APIKeyEnv       string            `yaml:"api_key_env" json:"api_key_env,omitempty"`
+	APIKeyFile      string            `yaml:"api_key_file" json:"api_key_file,omitempty"`
+	Unauthenticated bool              `yaml:"unauthenticated" json:"unauthenticated,omitempty"`
+	WireAPI         string            `yaml:"wire_api" json:"wire_api"`
+	ModelCatalogs   map[string]string `yaml:"model_catalogs" json:"model_catalogs,omitempty"`
+	Models          map[string]Model  `yaml:"models" json:"models"`
 }
 
 type Model struct {
@@ -42,6 +43,18 @@ func (u Upstream) validate() error {
 	}
 	if err := validBaseURL(u.BaseURL); err != nil {
 		return err
+	}
+	for kind, catalog := range u.ModelCatalogs {
+		if kind != "chat" && kind != "embedding" && kind != "transcription" {
+			return fmt.Errorf("unsupported model catalog type %q", kind)
+		}
+		for _, segment := range strings.Split(catalog, "/") {
+			if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, func(r rune) bool {
+				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
+			}) >= 0 {
+				return fmt.Errorf("model catalog %q must be a relative path under base_url", kind)
+			}
+		}
 	}
 	if err := secret.Validate(u.APIKeyEnv, u.APIKeyFile); err != nil {
 		return fmt.Errorf("API key: %w", err)

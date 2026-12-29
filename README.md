@@ -77,6 +77,14 @@ A mixed group requires a literal `models.only` list. IDs declared by a listed up
 
 Groups with local upstreams use HTTP. MAG forwards local requests to the configured native API and supplies that upstream's credential. Set each model's `type` to `chat`, `embedding` or `transcription`. Existing chat entries may omit `type`. A chat model can declare `operations: [responses, chat_completions]` and add `responses_compact` when the upstream supports it. An omitted `operations` list enables all operations for the model type, including compact for chat. Embedding and transcription models use `embeddings` and `transcriptions` respectively. The legacy `wire_api: responses` setting can be omitted. Verify optional operations and capabilities with the actual upstream. Transcription uses multipart form data and returns the upstream's response format, including plain text when requested.
 
+`mag status` checks each configured model against the upstream's `models` endpoint by default. When an upstream has separate catalogs, set `model_catalogs` on that upstream with a relative path for each model type. The path is relative to `base_url` and uses the same credential and proxy settings as the upstream. Types without an override continue to use `models`.
+
+```yaml
+model_catalogs:
+  embedding: embeddings/models
+  transcription: audio/transcriptions/models
+```
+
 ### Secret inputs
 
 | Purpose | Environment variable | File |
