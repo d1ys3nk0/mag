@@ -42,7 +42,6 @@ type Subscription struct {
 }
 type Group struct {
 	ResponsesHTTPCompat *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
-	LegacyLiteLLMCompat *bool               `yaml:"litellm_compat,omitempty" json:"-"`
 	Subscriptions       []string            `yaml:"subscriptions" json:"subscriptions"`
 	Upstreams           []string            `yaml:"upstreams" json:"upstreams,omitempty"`
 	Strategy            string              `yaml:"strategy" json:"strategy"`
@@ -92,6 +91,9 @@ func Load(path string) (*Config, error) {
 						continue
 					}
 					for k := 0; k+1 < len(group.Content); k += 2 {
+						if group.Content[k].Value == "litellm_compat" {
+							return nil, fmt.Errorf("group %q: litellm_compat was removed; use responses_http_compat", groups.Content[j].Value)
+						}
 						if group.Content[k].Value == "models" {
 							if group.Content[k+1].Tag == "!!null" {
 								return nil, fmt.Errorf("group %q: models must be a mapping", groups.Content[j].Value)
@@ -188,14 +190,6 @@ func Load(path string) (*Config, error) {
 				return nil, fmt.Errorf("group %q: providers must match", name)
 			}
 			provider = sub.Provider
-		}
-		if group.LegacyLiteLLMCompat != nil {
-			if group.ResponsesHTTPCompat != nil {
-				return nil, fmt.Errorf("group %q: set only one of responses_http_compat and litellm_compat", name)
-			}
-			group.ResponsesHTTPCompat = group.LegacyLiteLLMCompat
-			group.LegacyLiteLLMCompat = nil
-			c.Groups[name] = group
 		}
 		if err := group.validateUpstreams(c.Upstreams); err != nil {
 			return nil, fmt.Errorf("group %q: %w", name, err)

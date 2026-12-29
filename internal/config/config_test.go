@@ -193,9 +193,10 @@ func TestResponsesHTTPCompatibilityConfiguration(t *testing.T) {
 	}{
 		{name: "default"},
 		{name: "canonical", settings: "    responses_http_compat: true\n", want: true},
-		{name: "legacy", settings: "    litellm_compat: true\n", want: true},
-		{name: "legacy disabled", settings: "    litellm_compat: false\n"},
-		{name: "both keys", settings: "    responses_http_compat: false\n    litellm_compat: true\n", wantError: "set only one of responses_http_compat and litellm_compat"},
+		{name: "legacy enabled", settings: "    litellm_compat: true\n", wantError: "litellm_compat was removed; use responses_http_compat"},
+		{name: "legacy disabled", settings: "    litellm_compat: false\n", wantError: "litellm_compat was removed; use responses_http_compat"},
+		{name: "legacy null", settings: "    litellm_compat: null\n", wantError: "litellm_compat was removed; use responses_http_compat"},
+		{name: "both keys", settings: "    responses_http_compat: false\n    litellm_compat: true\n", wantError: "litellm_compat was removed; use responses_http_compat"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
