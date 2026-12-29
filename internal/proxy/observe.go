@@ -114,6 +114,7 @@ func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback str
 
 type observedBody struct {
 	terminal  func()
+	quota     func([]byte)
 	readError error
 	io.ReadCloser
 	turn                      *turn
@@ -126,11 +127,28 @@ type observedBody struct {
 }
 
 func observeBody(response *http.Response, t *turn, terminal func()) *observedBody {
+	if t == nil {
+		t = &turn{}
+	}
+	if terminal == nil {
+		terminal = func() {}
+	}
 	media, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	encoded := response.Header.Get("Content-Encoding")
 	transparent := encoded == "" || strings.EqualFold(encoded, "identity")
 	return &observedBody{ReadCloser: response.Body, turn: t, terminal: terminal, sse: transparent && media == "text/event-stream",
 		json: transparent && (media == "application/json" || media == "" || strings.HasSuffix(media, "+json"))}
+}
+
+func observeQuota(body *observedBody, source Source) {
+	if body == nil || source == nil {
+		return
+	}
+	body.quota = func(event []byte) {
+		if isWebSocketQuotaError(event) {
+			notifyQuotaRejected(source, time.Time{})
+		}
+	}
 }
 
 func (b *observedBody) Read(p []byte) (int, error) {
@@ -182,6 +200,9 @@ func (b *observedBody) readSSE(raw []byte) {
 func (b *observedBody) sseLine(line []byte) {
 	if len(line) == 0 {
 		if !b.discardEvent {
+			if b.quota != nil {
+				b.quota(b.data)
+			}
 			var event responseEvent
 			if json.Unmarshal(b.data, &event) == nil {
 				if b.turn.observe(event) {
