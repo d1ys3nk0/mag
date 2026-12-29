@@ -8,7 +8,9 @@ import (
 	"github.com/d1ys3nk0/mag/internal/metrics"
 	"github.com/d1ys3nk0/mag/internal/policy"
 	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/router"
 	"github.com/d1ys3nk0/mag/internal/subscription"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -91,19 +93,23 @@ func TestMetricsUnixSocketRequiresTokenAndServesPrivately(t *testing.T) {
 	if err := os.WriteFile(tokenPath, []byte("012345678901234567890123"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reg := &subscription.Registry{}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{}}
+	routes := router.New(&config.Config{Subscriptions: map[string]config.Subscription{"work": {}}, Groups: map[string]config.Group{"team": {Subscriptions: []string{"work"}}}}, reg)
 	store, err := metrics.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	if err := store.Record(metrics.Event{Identity: metrics.Identity{KeyID: "test"}, Group: "team", Subscription: "work", Usage: map[string]uint64{"input": 7}}); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Metrics{Listen: "unix://" + path}
-	if stop, err := serveMetrics(context.Background(), cfg, reg, store, nil); err == nil {
+	if stop, err := serveMetrics(context.Background(), cfg, reg, store, nil, routes.WriteSubscriptionMetrics); err == nil {
 		stop()
 		t.Fatal("missing token accepted")
 	}
 	cfg.BearerTokenFile = tokenPath
-	stop, err := serveMetrics(context.Background(), cfg, reg, store, nil)
+	stop, err := serveMetrics(context.Background(), cfg, reg, store, nil, routes.WriteSubscriptionMetrics)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +135,20 @@ func TestMetricsUnixSocketRequiresTokenAndServesPrivately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`mag_subscription_requests_total{group="team",subscription="work"} 1`, `mag_subscription_tokens_total{group="team",subscription="work",token_kind="input"} 7`, `mag_subscription_quota_policy_percent{group="team",window="default",threshold="stop_new"} 10`, `mag_subscription_eligible{group="team",subscription="work",scope="new"} 0`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("missing %q in scrape: %s", want, body)
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authenticated status: %d", resp.StatusCode)
 	}
-	if duplicate, err := serveMetrics(context.Background(), cfg, reg, store, nil); err == nil {
+	if duplicate, err := serveMetrics(context.Background(), cfg, reg, store, nil, nil); err == nil {
 		duplicate()
 		t.Fatal("active socket replaced")
 	}
@@ -191,7 +206,7 @@ func TestMetricsEnvironmentToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	stop, err := serveMetrics(t.Context(), cfg, reg, store, nil)
+	stop, err := serveMetrics(t.Context(), cfg, reg, store, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +235,7 @@ func TestMetricsEnvironmentToken(t *testing.T) {
 	stop()
 	stop = nil
 	t.Setenv("MAG_TEST_METRICS_TOKEN", "")
-	if _, err := serveMetrics(t.Context(), cfg, reg, store, nil); err == nil {
+	if _, err := serveMetrics(t.Context(), cfg, reg, store, nil, nil); err == nil {
 		t.Fatal("accepted empty environment token")
 	}
 }

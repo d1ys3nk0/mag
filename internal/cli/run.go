@@ -81,7 +81,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return fmt.Errorf("start mandatory local key control: %w", err)
 	}
 	defer control.Close()
-	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals, monitor)
+	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals, monitor, routes.WriteSubscriptionMetrics)
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }
 
-func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store, monitor *monitoringService) (func(), error) {
+func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store, monitor *monitoringService, subscriptionMetrics func(io.Writer)) (func(), error) {
 	if cfg.Listen == "" {
 		if cfg.BearerTokenFile != "" || cfg.BearerTokenEnv != "" {
 			return nil, errors.New("metrics bearer token source requires metrics.listen")
@@ -145,9 +145,13 @@ func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Reg
 		}
 		return bearerAuthorized(r, token)
 	}
-	var extra func(io.Writer)
-	if monitor != nil {
-		extra = monitor.writeMetrics
+	extra := func(w io.Writer) {
+		if subscriptionMetrics != nil {
+			subscriptionMetrics(w)
+		}
+		if monitor != nil {
+			monitor.writeMetrics(w)
+		}
 	}
 	handler := metrics.Handler(store, collection, authorize, extra)
 	if monitor != nil {

@@ -138,6 +138,34 @@ collection success and time since last success before using cached usage in an
 alert. A successful Prometheus scrape can still contain stale subscription
 data.
 
+## Subscription routing and attribution
+
+These metrics describe ChatGPT subscription routing. Local upstream traffic and
+requests without an attributed subscription do not contribute to the request
+or token counters. Attribution starts with this version; existing totals are
+not backfilled. Requests count completed observations, including those without
+provider usage, but exclude WebSocket connection attempts. Token counts use
+provider-reported usage and the `token_kind` values described above.
+
+| Metric | Type | Labels and meaning |
+| --- | --- | --- |
+| `mag_subscription_requests_total` | Counter | `group`, `subscription`. Attributed requests and WebSocket turns. |
+| `mag_subscription_tokens_total` | Counter | `group`, `subscription`, `token_kind`. Attributed provider-reported tokens. |
+| `mag_subscription_bindings` | Gauge | `subscription`. Current conversation assignments, excluding session aliases and key pins. A scan error omits the samples. |
+| `mag_subscription_quota_policy_percent` | Gauge | `group`, `window`, `threshold`. Effective remaining-quota thresholds; `threshold` is `stop_new` or `reject`. |
+| `mag_subscription_eligible` | Gauge | `group`, `subscription`, `scope` (`new` or `existing`). Eligibility under cached router observations; `NaN` means a healthy subscription has no quota observation yet. |
+| `mag_subscription_quota_rejections_total` | Counter | `group`, `subscription`, `reason` (`policy` or `provider`). Policy counts blocked selection attempts, including alternatives; provider counts quota notifications, deduplicated per source until a successful subsequent socket turn. |
+| `mag_subscription_reassignments_total` | Counter | `group`, `from_subscription`, `to_subscription`. Completed key pin switches. |
+
+Request and token totals persist with `usage-totals.json`. Rejection and
+reassignment counters reset on process restart. Bindings are read from the
+persisted affinity state at scrape time. Eligibility uses cached router state,
+not a fresh provider poll; after restart it cannot establish prior quota
+observations until routing observes them again. Check subscription collection
+success and freshness before drawing conclusions about quota. A missing series
+is not necessarily zero: counters appear after their first observation, and
+binding samples can be omitted on a state read error.
+
 ## Session monitoring
 
 These families require optional [session history](session-history.md).
@@ -186,4 +214,22 @@ Seconds since the last successful collection for each configured subscription:
 
 ```promql
 time() - chatgpt_usage_last_success_timestamp_seconds{job="mag"}
+```
+
+Attributed request rate by subscription:
+
+```promql
+sum by (group, subscription) (rate(mag_subscription_requests_total{job="mag"}[5m]))
+```
+
+Subscriptions currently ineligible for new conversations:
+
+```promql
+mag_subscription_eligible{job="mag", scope="new"} == 0
+```
+
+Quota rejection attempts by reason:
+
+```promql
+sum by (group, subscription, reason) (rate(mag_subscription_quota_rejections_total{job="mag"}[5m]))
 ```
