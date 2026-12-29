@@ -87,8 +87,13 @@ type sessionBinding struct {
 	Standalone *Binding `json:"standalone,omitempty"`
 	Threads    []string `json:"threads,omitempty"`
 }
+type keyBinding struct {
+	Binding
+	Pending    bool   `json:"pending,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+}
 type groupBindings struct {
-	Keys     map[string]Binding        `json:"keys,omitempty"`
+	Keys     map[string]keyBinding     `json:"keys,omitempty"`
 	Threads  map[string]Binding        `json:"threads"`
 	Sessions map[string]sessionBinding `json:"sessions"`
 }
@@ -246,7 +251,8 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 	}
 	return b, nil
 }
-func writeGroup(dir, path string, doc groupBindings) error {
+func writeGroup(dir, path string, doc groupBindings) error { return writeJSON(dir, path, doc) }
+func writeJSON(dir, path string, doc any) error {
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -304,53 +310,147 @@ func lockGroup(ctx context.Context, fd int) error {
 
 // ReconcileKey resolves a per-key binding, allowing the caller to replace it.
 func (s *Store) ReconcileKey(ctx context.Context, group, key string, choose func(*Binding) (Binding, error)) (Binding, error) {
+	b, _, err := s.ReconcileKeyState(ctx, group, key, func(b *Binding, _ bool) (Binding, error) { return choose(b) })
+	return b, err
+}
+
+// ReconcileKeyState atomically resolves a binding and its pending reassignment.
+func (s *Store) ReconcileKeyState(ctx context.Context, group, key string, choose func(*Binding, bool) (Binding, error)) (Binding, uint64, error) {
+	var result Binding
+	var generation uint64
+	err := s.updateKey(ctx, group, key, func(old keyBinding, found bool) (keyBinding, error) {
+		generation = old.Generation
+		var existing *Binding
+		if found {
+			b := old.Binding
+			existing = &b
+		}
+		b, err := choose(existing, old.Pending)
+		if err != nil {
+			return old, err
+		}
+		if b.Subscription == "" || b.Account == "" {
+			return old, errors.New("invalid affinity binding")
+		}
+		result = b
+		generation = old.Generation
+		if !found || b != old.Binding || old.Pending || generation == 0 {
+			generation++
+		}
+		return keyBinding{Binding: b, Generation: generation}, nil
+	})
+	return result, generation, err
+}
+
+// RejectKey marks only the assignment that actually produced the rejection.
+func (s *Store) RejectKey(ctx context.Context, group, key string, expected Binding, generation uint64) error {
+	return s.updateKey(ctx, group, key, func(old keyBinding, found bool) (keyBinding, error) {
+		if found && old.Binding == expected && old.Generation == generation {
+			old.Pending = true
+		}
+		return old, nil
+	})
+}
+func (s *Store) updateKey(ctx context.Context, group, key string, update func(keyBinding, bool) (keyBinding, error)) error {
 	if key == "" {
-		return Binding{}, errors.New("key is required")
+		return errors.New("key is required")
 	}
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return Binding{}, err
+		return err
 	}
 	groupKey := hashID("group", group)
 	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return Binding{}, err
+		return err
 	}
 	defer lock.Close()
 	if err := lockGroup(ctx, int(lock.Fd())); err != nil {
-		return Binding{}, err
+		return err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	path := filepath.Join(s.dir, "group-"+groupKey+".json")
-	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}, Keys: map[string]Binding{}}
+	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}, Keys: map[string]keyBinding{}}
 	raw, err := os.ReadFile(path)
 	if err == nil {
 		if json.Unmarshal(raw, &doc) != nil || doc.Threads == nil || doc.Sessions == nil {
-			return Binding{}, errors.New("invalid affinity group")
+			return errors.New("invalid affinity group")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return Binding{}, err
+		return err
 	}
 	if doc.Keys == nil {
-		doc.Keys = map[string]Binding{}
+		doc.Keys = map[string]keyBinding{}
 	}
 	id := hashID("key", key)
 	old, found := doc.Keys[id]
-	var existing *Binding
-	if found {
-		existing = &old
-	}
-	b, err := choose(existing)
+	next, err := update(old, found)
 	if err != nil {
-		return Binding{}, err
+		return err
 	}
-	if b.Subscription == "" || b.Account == "" {
-		return Binding{}, errors.New("invalid affinity binding")
+	if next != old {
+		doc.Keys[id] = next
+		return writeGroup(s.dir, path, doc)
 	}
-	if !found || b != old {
-		doc.Keys[id] = b
-		if err := writeGroup(s.dir, path, doc); err != nil {
-			return Binding{}, err
+	return nil
+}
+
+// QuotaRejection persists an upstream exhaustion independently of key bindings.
+type QuotaRejection struct {
+	Until    time.Time `json:"until"`
+	Unknown  bool      `json:"unknown,omitempty"`
+	Observed time.Time `json:"observed"`
+}
+
+func (s *Store) Quota(ctx context.Context, name string, update func(*QuotaRejection) (*QuotaRejection, error)) (*QuotaRejection, error) {
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return nil, err
+	}
+	id := hashID("quota", name)
+	lock, err := os.OpenFile(filepath.Join(s.dir, "quota-"+id+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := lockGroup(ctx, int(lock.Fd())); err != nil {
+		return nil, err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	path := filepath.Join(s.dir, "quota-"+id+".json")
+	var old *QuotaRejection
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var value QuotaRejection
+		if json.Unmarshal(raw, &value) != nil || value.Until.IsZero() {
+			return nil, errors.New("invalid quota rejection")
+		}
+		old = &value
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	next, err := update(old)
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		if old != nil {
+			if err := os.Remove(path); err != nil {
+				return nil, err
+			}
+			d, err := os.Open(s.dir)
+			if err != nil {
+				return nil, err
+			}
+			defer d.Close()
+			if err := d.Sync(); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	if old == nil || *next != *old {
+		if err := writeJSON(s.dir, path, next); err != nil {
+			return nil, err
 		}
 	}
-	return b, nil
+	return next, nil
 }

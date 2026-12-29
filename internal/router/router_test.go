@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -651,11 +652,121 @@ func TestKeyBindingReassignsAfterQuotaRejection(t *testing.T) {
 		t.Fatal("binding lost on restart")
 	}
 	first.(interface{ QuotaRejected(time.Time) }).QuotaRejected(time.Now().Add(time.Hour))
+	route, ctx = makeRoute()
 	if got := account(pick()); got != "b" {
 		t.Fatalf("replacement: %s", got)
+	}
+	first.(interface{ QuotaRejected(time.Time) }).QuotaRejected(time.Now().Add(time.Hour))
+	if got := account(pick()); got != "b" {
+		t.Fatalf("late rejection moved current key: %s", got)
 	}
 	route, ctx = makeRoute()
 	if got := account(pick()); got != "b" {
 		t.Fatalf("replacement lost on restart: %s", got)
+	}
+}
+
+type windowsClient struct {
+	fake
+	windows []provider.Window
+}
+
+func (f *windowsClient) Status(context.Context) (provider.Status, error) {
+	return provider.Status{Windows: f.windows}, nil
+}
+func TestQuotaAppliesStrictestWindowOverride(t *testing.T) {
+	stop, reject := 20.0, 8.0
+	g := config.Group{Subscriptions: []string{"a"}, Quota: config.Quota{Windows: map[string]config.QuotaThresholds{"7d": {StopNew: &stop, Reject: &reject}}}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": g}}
+	a := &windowsClient{fake: fake{"a"}, windows: []provider.Window{{DurationSeconds: 18000, UsedPercent: 40}, {DurationSeconds: 604800, UsedPercent: 85}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: a}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"new"}}); code != 429 {
+		t.Fatalf("weekly override: %d", code)
+	}
+	a.windows[1].UsedPercent = 79
+	route, _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"existing"}}); code != 0 {
+		t.Fatal(code)
+	}
+	a.windows[1].UsedPercent = 92
+	route, _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"existing"}}); code != 429 {
+		t.Fatalf("weekly rejection: %d", code)
+	}
+}
+func TestConcurrentKeyAssignmentStaysSticky(t *testing.T) {
+	root := t.TempDir()
+	keys := clientkey.Open(root)
+	_, secret, err := keys.Create("test", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	const n = 20
+	results := make(chan string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := router.New(cfg, reg)
+			req := httptest.NewRequest("POST", "/default/v1/responses", nil)
+			req.Header.Set("Authorization", "Bearer "+secret)
+			admitted, _ := r.AdmitKey(keys, httptest.NewRecorder(), req)
+			if admitted == nil {
+				results <- "denied"
+				return
+			}
+			route, _ := r.Resolve("POST", "/default/v1/responses")
+			source, code := route.Select(admitted.Context(), http.Header{})
+			if code != 0 {
+				results <- "failed"
+				return
+			}
+			h, _, err := source.Authorization(admitted.Context())
+			if err != nil {
+				results <- "failed"
+				return
+			}
+			results <- h.Get("Chatgpt-Account-Id")
+		}()
+	}
+	wg.Wait()
+	close(results)
+	first := ""
+	for got := range results {
+		if first == "" {
+			first = got
+		}
+		if got != first || (got != "a" && got != "b") {
+			t.Fatalf("inconsistent assignment: %q, %q", first, got)
+		}
+	}
+}
+
+func TestIdentifiedQuotaRejectionSurvivesRestart(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	h := http.Header{"Thread-Id": []string{"old"}}
+	source, code := route.Select(context.Background(), h)
+	if code != 0 {
+		t.Fatal(code)
+	}
+	source.(interface{ QuotaRejected(time.Time) }).QuotaRejected(time.Now().Add(time.Hour))
+	route, _ = router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
+	if _, code := route.Select(context.Background(), h); code != 429 {
+		t.Fatalf("identified binding: %d", code)
+	}
+	other, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"new"}})
+	if code != 0 {
+		t.Fatal(code)
+	}
+	auth, _, err := other.Authorization(context.Background())
+	if err != nil || auth.Get("Chatgpt-Account-Id") != "b" {
+		t.Fatalf("new binding: %v %v", auth, err)
 	}
 }

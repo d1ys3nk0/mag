@@ -24,13 +24,12 @@ type Router struct {
 	next               *balancer.RoundRobin
 	health             map[string]time.Time
 	quota              map[string]quotaObservation
-	rejectedKeys       map[string]bool
 	credentialMu       sync.RWMutex
 	credentialsStopped bool
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
-	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}, rejectedKeys: map[string]bool{}}
+	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}}
 }
 
 // Revoke permanently excludes a subscription until the server restarts.
@@ -128,24 +127,27 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			s, _, code := r.pick(ctx, group, g, path, h)
 			return s, code
 		}
-		identity := group + "\x00" + key.ID
+		var rejectedBinding *affinity.Binding
 		var selected proxy.Source
 		status := 0
-		_, err := r.bindings.ReconcileKey(ctx, group, key.ID, func(existing *affinity.Binding) (affinity.Binding, error) {
-			if existing != nil && !r.rejectedKeys[identity] {
+		_, generation, err := r.bindings.ReconcileKeyState(ctx, group, key.ID, func(existing *affinity.Binding, pending bool) (affinity.Binding, error) {
+			if existing != nil && !pending {
 				if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
 					status = http.StatusBadRequest
 					return affinity.Binding{}, errors.New("conflicting account")
 				}
 				selected, status = r.bound(ctx, g, *existing)
 				if status == http.StatusTooManyRequests {
-					r.rejectedKeys[identity] = true
+					b := *existing
+					rejectedBinding = &b
 				}
 				if status != 0 && status != http.StatusConflict {
 					return affinity.Binding{}, errors.New("bound subscription unavailable")
 				}
 				if status == 0 {
-					selected.(*source).key = identity
+					selected.(*source).key = key.ID
+					selected.(*source).keyGroup = group
+					selected.(*source).binding = *existing
 					return *existing, nil
 				}
 			}
@@ -154,16 +156,24 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			if status != 0 {
 				return affinity.Binding{}, errors.New("subscription unavailable")
 			}
-			selected.(*source).key = identity
-			delete(r.rejectedKeys, identity)
+			selected.(*source).key = key.ID
+			selected.(*source).keyGroup = group
+			selected.(*source).binding = b
 			return b, nil
 		})
+		if rejectedBinding != nil {
+			// A failed selection has not changed the existing generation.
+			if markErr := r.bindings.RejectKey(ctx, group, key.ID, *rejectedBinding, generation); markErr != nil {
+				return nil, http.StatusServiceUnavailable
+			}
+		}
 		if err != nil {
 			if status != 0 {
 				return nil, status
 			}
 			return nil, http.StatusServiceUnavailable
 		}
+		selected.(*source).generation = generation
 		return selected, 0
 	}
 	var selected proxy.Source
@@ -344,10 +354,13 @@ func (r *Router) markFailure(name string, err error) {
 
 type source struct {
 	provider.Client
-	router *Router
-	name   string
-	key    string
-	group  config.Group
+	router     *Router
+	name       string
+	key        string
+	keyGroup   string
+	binding    affinity.Binding
+	generation uint64
+	group      config.Group
 }
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
@@ -390,6 +403,19 @@ type quotaObservation struct {
 func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Client, group config.Group) int {
 	now := time.Now()
 	observation := r.quota[name]
+	storageCtx, storageCancel := context.WithTimeout(ctx, time.Second)
+	defer storageCancel()
+	persisted, persistErr := r.bindings.Quota(storageCtx, name, func(old *affinity.QuotaRejection) (*affinity.QuotaRejection, error) { return old, nil })
+	if persistErr != nil {
+		return 2
+	}
+	if persisted != nil {
+		observation.exhaustedUntil = persisted.Until
+		observation.exhaustedUnknown = persisted.Unknown
+		if observation.checkedAt.Before(persisted.Observed) {
+			observation.checkedAt = persisted.Observed
+		}
+	}
 	refresh := observation.checkedAt.IsZero() || now.Sub(observation.checkedAt) >= 15*time.Second
 	for _, w := range observation.windows {
 		if !w.ResetsAt.IsZero() && w.ResetsAt.After(observation.checkedAt) && !now.Before(w.ResetsAt) {
@@ -417,9 +443,20 @@ func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Cl
 							healthy = false
 						}
 					}
-					if healthy {
-						observation.exhaustedUntil = time.Time{}
-						observation.exhaustedUnknown = false
+					if healthy && persisted != nil {
+						current, err := r.bindings.Quota(storageCtx, name, func(current *affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
+							if current != nil && *current == *persisted {
+								return nil, nil
+							}
+							return current, nil
+						})
+						if err == nil && current == nil {
+							observation.exhaustedUntil = time.Time{}
+							observation.exhaustedUnknown = false
+						} else if err == nil {
+							observation.exhaustedUntil = current.Until
+							observation.exhaustedUnknown = current.Unknown
+						}
 					}
 				}
 			}
@@ -457,8 +494,18 @@ func (s *source) QuotaRejected(reset time.Time) {
 	observation.checkedAt = time.Now()
 	observation.exhaustedUntil = reset
 	s.router.quota[s.name] = observation
+	storageCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = s.router.bindings.Quota(storageCtx, s.name, func(old *affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
+		next := &affinity.QuotaRejection{Until: reset, Unknown: observation.exhaustedUnknown, Observed: observation.checkedAt}
+		if old != nil && old.Until.After(next.Until) {
+			next.Until = old.Until
+			next.Unknown = old.Unknown
+		}
+		return next, nil
+	})
 	if s.key != "" {
-		s.router.rejectedKeys[s.key] = true
+		_ = s.router.bindings.RejectKey(storageCtx, s.keyGroup, s.key, s.binding, s.generation)
 	}
 }
 
@@ -470,7 +517,7 @@ func (s *source) AllowTurn(ctx context.Context) bool {
 	defer s.router.mu.Unlock()
 	allowed := s.router.quotaLevel(ctx, s.name, s.Client, s.group) < 2
 	if !allowed && s.key != "" {
-		s.router.rejectedKeys[s.key] = true
+		_ = s.router.bindings.RejectKey(ctx, s.keyGroup, s.key, s.binding, s.generation)
 	}
 	return allowed
 }
