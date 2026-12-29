@@ -53,8 +53,6 @@ groups:
 
 For HTTP clients that use the OpenAI Responses API with a ChatGPT backend, set `responses_http_compat: true` on a dedicated group to enable request and response adaptation. MAG selects the mode by URL group. It normalizes supported `POST /v1/responses` requests, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client's `stream` setting. The mode rejects WebSocket upgrades. Use direct forwarding for native Codex groups. Validate the integration and cancellation behavior before retiring an existing adapter.
 
-The `litellm_compat` setting was removed. Before upgrading, replace it with `responses_http_compat` in each affected group and keep the existing group names and scoped keys. For rollback, retain the previous MAG version with its matching configuration.
-
 ## Self-hosted inference
 
 Use [the ChatGPT configuration](config.example.yaml), [the local-only example](examples/local.yaml) or [the mixed example](examples/mixed.yaml) as a starting point. Set each upstream's `base_url` to its Responses API base, including any version prefix. Use the exact model ID the server accepts and record the capabilities and context limit verified for that model. A local-only group needs no ChatGPT sign-in. Start the upstream, validate the configuration, check availability with `mag status` and issue a key scoped to the group.

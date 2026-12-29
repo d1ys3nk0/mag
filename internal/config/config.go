@@ -91,9 +91,6 @@ func Load(path string) (*Config, error) {
 						continue
 					}
 					for k := 0; k+1 < len(group.Content); k += 2 {
-						if group.Content[k].Value == "litellm_compat" {
-							return nil, fmt.Errorf("group %q: litellm_compat was removed; use responses_http_compat", groups.Content[j].Value)
-						}
 						if group.Content[k].Value == "models" {
 							if group.Content[k+1].Tag == "!!null" {
 								return nil, fmt.Errorf("group %q: models must be a mapping", groups.Content[j].Value)

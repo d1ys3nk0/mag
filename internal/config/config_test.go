@@ -193,10 +193,7 @@ func TestResponsesHTTPCompatibilityConfiguration(t *testing.T) {
 	}{
 		{name: "default"},
 		{name: "canonical", settings: "    responses_http_compat: true\n", want: true},
-		{name: "legacy enabled", settings: "    litellm_compat: true\n", wantError: "litellm_compat was removed; use responses_http_compat"},
-		{name: "legacy disabled", settings: "    litellm_compat: false\n", wantError: "litellm_compat was removed; use responses_http_compat"},
-		{name: "legacy null", settings: "    litellm_compat: null\n", wantError: "litellm_compat was removed; use responses_http_compat"},
-		{name: "both keys", settings: "    responses_http_compat: false\n    litellm_compat: true\n", wantError: "litellm_compat was removed; use responses_http_compat"},
+		{name: "unknown group setting", settings: "    unsupported_setting: true\n", wantError: "field unsupported_setting not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -221,7 +218,7 @@ func TestResponsesHTTPCompatibilityConfiguration(t *testing.T) {
 			if err := json.Unmarshal(encoded, &fields); err != nil {
 				t.Fatal(err)
 			}
-			if _, legacy := fields["litellm_compat"]; legacy || (string(fields["responses_http_compat"]) == "true") != tc.want {
+			if (string(fields["responses_http_compat"]) == "true") != tc.want {
 				t.Fatalf("unexpected compatibility settings in %s", encoded)
 			}
 		})
@@ -266,11 +263,6 @@ groups:
 		{
 			name:      "compatibility mode unavailable",
 			yaml:      document + "    responses_http_compat: true\n",
-			wantError: "responses_http_compat",
-		},
-		{
-			name:      "legacy compatibility mode unavailable",
-			yaml:      document + "    litellm_compat: true\n",
 			wantError: "responses_http_compat",
 		},
 	} {
