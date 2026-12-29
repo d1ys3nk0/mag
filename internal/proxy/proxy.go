@@ -298,9 +298,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				pr.Out.Header.Del("Accept-Encoding")
 			}
 			if route.GroupAPI && route.Path == "/v1/models" {
-				query := pr.Out.URL.Query()
-				query.Del("type")
-				pr.Out.URL.RawQuery = query.Encode()
+				pr.Out.URL.RawQuery = catalogUpstreamQuery(pr.In, target)
 				pr.Out.Header.Del("If-None-Match")
 				pr.Out.Header.Del("If-Modified-Since")
 			}

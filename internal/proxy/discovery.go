@@ -74,9 +74,7 @@ func (h *handler) subscriptionCatalog(r *http.Request, route Route) []json.RawMe
 	if err != nil {
 		return nil
 	}
-	query := r.URL.Query()
-	query.Del("type")
-	req.URL.RawQuery = query.Encode()
+	req.URL.RawQuery = catalogUpstreamQuery(r, target)
 	req.Header = auth.Clone()
 	req.Header.Set("Accept", "application/json")
 	for _, key := range []string{"User-Agent", "Originator"} {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/d1ys3nk0/mag/internal/config"
@@ -114,6 +115,16 @@ func filterCatalog(resp *http.Response, policy modelPolicy) error {
 type allowAllModels struct{}
 
 func (allowAllModels) Allows(string) bool { return true }
+
+// Codex requires a client version even when MAG serves an OpenAI catalog.
+func catalogUpstreamQuery(r *http.Request, target *url.URL) string {
+	query := r.URL.Query()
+	query.Del("type")
+	if target.Path == "/backend-api/codex/models" && query.Get("client_version") == "" {
+		query.Set("client_version", "0.179.0")
+	}
+	return query.Encode()
+}
 
 // isCodexRequest recognizes the remote catalog query used by Codex and its originator header.
 func isCodexRequest(r *http.Request) bool {

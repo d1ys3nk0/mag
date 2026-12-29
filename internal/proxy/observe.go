@@ -119,6 +119,8 @@ type observedBody struct {
 	io.ReadCloser
 	turn                      *turn
 	sse                       bool
+	detectSSE                 bool
+	streamPrefix              string
 	json                      bool
 	data                      []byte
 	line                      []byte
@@ -137,7 +139,8 @@ func observeBody(response *http.Response, t *turn, terminal func()) *observedBod
 	encoded := response.Header.Get("Content-Encoding")
 	transparent := encoded == "" || strings.EqualFold(encoded, "identity")
 	return &observedBody{ReadCloser: response.Body, turn: t, terminal: terminal, sse: transparent && media == "text/event-stream",
-		json: transparent && (media == "application/json" || media == "" || strings.HasSuffix(media, "+json"))}
+		detectSSE: transparent && (media == "" || media == "text/plain"),
+		json:      transparent && (media == "application/json" || media == "" || strings.HasSuffix(media, "+json"))}
 }
 
 func observeQuota(body *observedBody, source Source) {
@@ -153,13 +156,17 @@ func observeQuota(body *observedBody, source Source) {
 
 func (b *observedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	raw := p[:n]
+	if b.detectSSE {
+		raw = b.classifyStream(raw)
+	}
 	if b.sse {
-		b.readSSE(p[:n])
+		b.readSSE(raw)
 	} else if b.json {
-		if len(b.data)+n > observationLimit {
+		if len(b.data)+len(raw) > observationLimit {
 			b.data, b.json = nil, false
 		} else {
-			b.data = append(b.data, p[:n]...)
+			b.data = append(b.data, raw...)
 		}
 	}
 	if err == io.EOF {
@@ -175,6 +182,37 @@ func (b *observedBody) Read(p []byte) (int, error) {
 		b.readError = err
 	}
 	return n, err
+}
+
+// Sniff only enough bytes to identify an SSE field. Read still returns each
+// upstream chunk immediately, even when the field name crosses a read boundary.
+func (b *observedBody) classifyStream(raw []byte) []byte {
+	if b.streamPrefix == "" {
+		raw = bytes.TrimLeft(raw, " \t\r\n")
+	}
+	for len(raw) > 0 {
+		b.streamPrefix += string(raw[:1])
+		raw = raw[1:]
+		potential := false
+		for _, marker := range []string{":", "data:", "event:", "id:", "retry:"} {
+			if marker == b.streamPrefix {
+				b.sse, b.detectSSE, b.json = true, false, false
+				b.readSSE([]byte(b.streamPrefix))
+				b.streamPrefix = ""
+				return raw
+			}
+			potential = potential || strings.HasPrefix(marker, b.streamPrefix)
+		}
+		if !potential {
+			b.detectSSE = false
+			if b.json {
+				b.data = append(b.data, b.streamPrefix...)
+			}
+			b.streamPrefix = ""
+			return raw
+		}
+	}
+	return nil
 }
 
 func (b *observedBody) readSSE(raw []byte) {

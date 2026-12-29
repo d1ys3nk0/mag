@@ -27,18 +27,30 @@ func observedProxy(upstream *httptest.Server, events chan<- metrics.Event) http.
 }
 
 func TestHTTPUsageReportsTerminalEventOnce(t *testing.T) {
+	const stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\r\n\r\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens_details\":{\"reasoning_tokens\":2}}}}\n\n" +
+		"data: {\"type\":\"response.completed\"}\n\n"
+	const document = `{"status":"completed","usage":{"input_tokens":3,"output_tokens":5,"input_tokens_details":{"cached_tokens":1},"output_tokens_details":{"reasoning_tokens":2}}}`
 	for _, tc := range []struct {
 		name, mime, output, outcome string
 		hasUsage, hasFirstToken     bool
+		split                       int
 	}{
-		{"stream", "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens_details\":{\"reasoning_tokens\":2}}}}\n\ndata: {\"type\":\"response.completed\"}\n\n", "success", true, true},
-		{"nonstream", "application/json", `{"status":"completed","usage":{"input_tokens":3,"output_tokens":5,"input_tokens_details":{"cached_tokens":1},"output_tokens_details":{"reasoning_tokens":2}}}`, "success", true, false},
-		{"early end", "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n", "error", false, true},
+		{"stream", "text/event-stream", stream, "success", true, true, 0},
+		{"plain stream", "text/plain; charset=utf-8", "\r\n" + stream, "success", true, true, 4},
+		{"missing stream media type", "", stream, "success", true, true, 0},
+		{"nonstream", "application/json", document, "success", true, false, 0},
+		{"missing JSON media type", "", "\n " + document, "success", true, false, 0},
+		{"early end", "text/plain", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n", "error", false, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", tc.mime)
-				for _, line := range strings.SplitAfter(tc.output, "\n") {
+				if tc.split > 0 {
+					_, _ = io.WriteString(w, tc.output[:tc.split])
+					w.(http.Flusher).Flush()
+				}
+				for _, line := range strings.SplitAfter(tc.output[tc.split:], "\n") {
 					_, _ = io.WriteString(w, line)
 					w.(http.Flusher).Flush()
 				}
