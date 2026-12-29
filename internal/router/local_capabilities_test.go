@@ -33,9 +33,16 @@ func TestLocalNativeOperations(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&input) != nil {
 				t.Error("bad embeddings body")
 			}
-			vectors := make([]float64, 1024)
+			count := 1
+			if batch, ok := input["input"].([]any); ok {
+				count = len(batch)
+			}
+			data := make([]any, count)
+			for i := range data {
+				data[i] = map[string]any{"index": i, "embedding": make([]float64, 1024)}
+			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"index": 0, "embedding": vectors}}})
+			json.NewEncoder(w).Encode(map[string]any{"data": data})
 		case "/v1/audio/transcriptions":
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
 				t.Error(err)
@@ -95,15 +102,25 @@ func TestLocalNativeOperations(t *testing.T) {
 			}
 		}
 	}
-	w := send("embeddings", "application/json", []byte(`{"model":"embed","input":["one","two"]}`), 200)
-	var embedding struct {
-		Data []struct {
-			Index     int       `json:"index"`
-			Embedding []float64 `json:"embedding"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(w.Body.Bytes(), &embedding) != nil || len(embedding.Data) != 1 || embedding.Data[0].Index != 0 || len(embedding.Data[0].Embedding) != 1024 {
-		t.Fatal("bad embedding response")
+	for _, tc := range []struct {
+		input string
+		count int
+	}{{`"one"`, 1}, {`["one","two"]`, 2}} {
+		w := send("embeddings", "application/json", []byte(`{"model":"embed","input":`+tc.input+`}`), 200)
+		var result struct {
+			Data []struct {
+				Index     int       `json:"index"`
+				Embedding []float64 `json:"embedding"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Data) != tc.count {
+			t.Fatalf("bad embeddings count: got %d, want %d", len(result.Data), tc.count)
+		}
+		for i, vector := range result.Data {
+			if vector.Index != i || len(vector.Embedding) != 1024 {
+				t.Fatalf("bad embedding %d", i)
+			}
+		}
 	}
 	for _, format := range []string{"json", "verbose_json", "text"} {
 		var body bytes.Buffer
