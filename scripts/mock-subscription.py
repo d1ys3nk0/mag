@@ -6,6 +6,7 @@ import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 def access_token(name, count, lifetime=3600):
     payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + lifetime}).encode())
@@ -54,6 +55,7 @@ class Subscription(BaseHTTPRequestHandler):
         return account
 
     def do_GET(self):
+        target = urlsplit(self.path)
         if self.path == "/control/seed":
             with self.server.lock:
                 sessions = {}
@@ -80,7 +82,11 @@ class Subscription(BaseHTTPRequestHandler):
             with self.server.lock:
                 self.server.usage += 1
             self.reply({"account_id": account, "plan_type": "plus"})
-        elif self.path == "/backend-api/codex/models":
+        elif target.path == "/backend-api/codex/models":
+            query = parse_qs(target.query, keep_blank_values=True)
+            if not any(query.get("client_version", [])) or "type" in query:
+                self.send_error(400)
+                return
             self.reply({"models": []})
         else:
             self.send_error(404)
