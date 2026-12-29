@@ -154,7 +154,7 @@ provider-reported usage and the `token_kind` values described above.
 | `mag_subscription_bindings` | Gauge | `subscription`. Current conversation assignments, excluding session aliases and key pins. A scan error omits the samples. |
 | `mag_subscription_quota_policy_percent` | Gauge | `group`, `window`, `threshold`. Effective remaining-quota thresholds; `threshold` is `stop_new` or `reject`. |
 | `mag_subscription_eligible` | Gauge | `group`, `subscription`, `scope` (`new` or `existing`). Eligibility under cached router observations; `NaN` means a healthy subscription has no quota observation yet. |
-| `mag_subscription_quota_rejections_total` | Counter | `group`, `subscription`, `reason` (`policy` or `provider`). Policy counts blocked selection attempts, including alternatives; provider counts quota notifications, deduplicated per source until a successful subsequent socket turn. |
+| `mag_subscription_quota_rejections_total` | Counter | `group`, `subscription`, `reason` (`policy` or `provider`). Policy counts blocked selection attempts, including alternatives; provider counts quota notifications, deduplicated per source until the next admitted socket turn. |
 | `mag_subscription_reassignments_total` | Counter | `group`, `from_subscription`, `to_subscription`. Completed key pin switches. |
 
 Request and token totals persist with `usage-totals.json`. Rejection and
