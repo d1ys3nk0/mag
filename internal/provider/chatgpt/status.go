@@ -97,8 +97,10 @@ func (limits rateLimits) appendWindows(out []provider.Window, name string) []pro
 		var reset time.Time
 		if window.ResetAt != nil && *window.ResetAt > 0 {
 			reset = time.Unix(*window.ResetAt, 0).UTC()
+		} else if window.ResetAfter != nil && *window.ResetAfter > 0 {
+			reset = time.Now().Add(time.Duration(*window.ResetAfter) * time.Second).UTC()
 		}
-		out = append(out, provider.Window{Name: name + " " + label, UsedPercent: *window.Used, ResetsAt: reset})
+		out = append(out, provider.Window{Name: name + " " + label, DurationSeconds: seconds, UsedPercent: *window.Used, ResetsAt: reset})
 	}
 	return out
 }

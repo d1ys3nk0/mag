@@ -23,12 +23,14 @@ type Router struct {
 	mu                 sync.Mutex
 	next               *balancer.RoundRobin
 	health             map[string]time.Time
+	quota              map[string]quotaObservation
+	rejectedKeys       map[string]bool
 	credentialMu       sync.RWMutex
 	credentialsStopped bool
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
-	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}}
+	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}, rejectedKeys: map[string]bool{}}
 }
 
 // Revoke permanently excludes a subscription until the server restarts.
@@ -73,11 +75,16 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 	if first == nil || first.Client == nil {
 		return proxy.Route{}, http.StatusServiceUnavailable
 	}
-	target, code := first.Client.Target(method, normalized)
+	targetPath := normalized
+	if method == http.MethodPost && normalized == "/v1/chat/completions" {
+		targetPath = "/v1/responses"
+	}
+	target, code := first.Client.Target(method, targetPath)
 	if code != 0 {
 		return proxy.Route{}, code
 	}
 	route := proxy.Route{
+		GroupAPI:            true,
 		ResponsesHTTPCompat: g.UsesResponsesHTTPCompat(),
 		Path:                normalized,
 		Target:              target,
@@ -114,13 +121,50 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 				*item.out = values[0]
 			}
 		}
-		if thread == "" && session == "" && len(g.Subscriptions) > 1 {
-			return nil, http.StatusBadRequest
-		}
 	}
 	if thread == "" && session == "" {
-		s, _, code := r.pick(ctx, group, g, path, h)
-		return s, code
+		key := AuthenticatedKey(ctx)
+		if path == "/v1/models" || key.ID == "" {
+			s, _, code := r.pick(ctx, group, g, path, h)
+			return s, code
+		}
+		identity := group + "\x00" + key.ID
+		var selected proxy.Source
+		status := 0
+		_, err := r.bindings.ReconcileKey(ctx, group, key.ID, func(existing *affinity.Binding) (affinity.Binding, error) {
+			if existing != nil && !r.rejectedKeys[identity] {
+				if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
+					status = http.StatusBadRequest
+					return affinity.Binding{}, errors.New("conflicting account")
+				}
+				selected, status = r.bound(ctx, g, *existing)
+				if status == http.StatusTooManyRequests {
+					r.rejectedKeys[identity] = true
+				}
+				if status != 0 && status != http.StatusConflict {
+					return affinity.Binding{}, errors.New("bound subscription unavailable")
+				}
+				if status == 0 {
+					selected.(*source).key = identity
+					return *existing, nil
+				}
+			}
+			var b affinity.Binding
+			selected, b, status = r.pick(ctx, group, g, path, h)
+			if status != 0 {
+				return affinity.Binding{}, errors.New("subscription unavailable")
+			}
+			selected.(*source).key = identity
+			delete(r.rejectedKeys, identity)
+			return b, nil
+		})
+		if err != nil {
+			if status != 0 {
+				return nil, status
+			}
+			return nil, http.StatusServiceUnavailable
+		}
+		return selected, 0
 	}
 	var selected proxy.Source
 	status := 0
@@ -193,6 +237,7 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 	if path != "/v1/models" {
 		start = r.next.Start(group, len(g.Subscriptions))
 	}
+	quotaBlocked := false
 	for n := 0; n < len(g.Subscriptions); n++ {
 		if ctx.Err() != nil {
 			return nil, affinity.Binding{}, http.StatusServiceUnavailable
@@ -201,6 +246,10 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 		name := g.Subscriptions[index]
 		s := r.reg.Subscriptions[name]
 		if s == nil || s.Client == nil || !r.available(ctx, name, s.Client) {
+			continue
+		}
+		if path != "/v1/models" && r.quotaLevel(ctx, name, s.Client, g) >= 1 {
+			quotaBlocked = true
 			continue
 		}
 		headers, _, err := r.authorize(ctx, s.Client)
@@ -221,7 +270,10 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 		if path != "/v1/models" {
 			r.next.Selected(group, index, len(g.Subscriptions))
 		}
-		return &source{Client: s.Client, router: r, name: name}, affinity.Binding{Subscription: name, Account: account}, 0
+		return &source{Client: s.Client, router: r, name: name, group: g}, affinity.Binding{Subscription: name, Account: account}, 0
+	}
+	if quotaBlocked {
+		return nil, affinity.Binding{}, http.StatusTooManyRequests
 	}
 	return nil, affinity.Binding{}, http.StatusServiceUnavailable
 }
@@ -244,6 +296,9 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	if !r.available(ctx, b.Subscription, s.Client) {
 		return nil, http.StatusServiceUnavailable
 	}
+	if r.quotaLevel(ctx, b.Subscription, s.Client, g) >= 2 {
+		return nil, http.StatusTooManyRequests
+	}
 	h, _, err := r.authorize(ctx, s.Client)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -254,7 +309,7 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	if h.Get("Chatgpt-Account-Id") != b.Account {
 		return nil, http.StatusConflict
 	}
-	return &source{Client: s.Client, router: r, name: b.Subscription}, 0
+	return &source{Client: s.Client, router: r, name: b.Subscription, group: g}, 0
 }
 func (r *Router) available(ctx context.Context, name string, c provider.Client) bool {
 	until, unhealthy := r.health[name]
@@ -291,6 +346,8 @@ type source struct {
 	provider.Client
 	router *Router
 	name   string
+	key    string
+	group  config.Group
 }
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
@@ -320,4 +377,100 @@ func (s *source) Unavailable() {
 	s.router.mu.Lock()
 	s.router.markFailure(s.name, nil)
 	s.router.mu.Unlock()
+}
+
+type quotaObservation struct {
+	windows          []provider.Window
+	exhaustedUntil   time.Time
+	exhaustedUnknown bool
+	checkedAt        time.Time
+}
+
+// quotaLevel returns 0 for eligible, 1 for existing bindings only, and 2 for rejection.
+func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Client, group config.Group) int {
+	now := time.Now()
+	observation := r.quota[name]
+	refresh := observation.checkedAt.IsZero() || now.Sub(observation.checkedAt) >= 15*time.Second
+	for _, w := range observation.windows {
+		if !w.ResetsAt.IsZero() && w.ResetsAt.After(observation.checkedAt) && !now.Before(w.ResetsAt) {
+			refresh = true
+		}
+	}
+	if refresh {
+		queryCtx, cancel := context.WithTimeout(ctx, time.Second)
+		status, err := r.status(queryCtx, client)
+		cancel()
+		observation.checkedAt = now
+		if err == nil && len(status.Windows) > 0 {
+			valid := make([]provider.Window, 0, len(status.Windows))
+			for _, w := range status.Windows {
+				if w.DurationSeconds > 0 && w.UsedPercent >= 0 && w.UsedPercent <= 100 {
+					valid = append(valid, w)
+				}
+			}
+			if len(valid) > 0 {
+				observation.windows = valid
+				if observation.exhaustedUnknown {
+					healthy := true
+					for _, w := range valid {
+						if 100-w.UsedPercent <= group.Quota.ForWindow(w.DurationSeconds).Reject {
+							healthy = false
+						}
+					}
+					if healthy {
+						observation.exhaustedUntil = time.Time{}
+						observation.exhaustedUnknown = false
+					}
+				}
+			}
+		}
+	}
+	level := 0
+	if now.Before(observation.exhaustedUntil) {
+		level = 2
+	}
+	for _, w := range observation.windows {
+		if !w.ResetsAt.IsZero() && !now.Before(w.ResetsAt) {
+			continue
+		}
+		limits := group.Quota.ForWindow(w.DurationSeconds)
+		remaining := 100 - w.UsedPercent
+		if remaining <= limits.Reject {
+			level = 2
+		} else if remaining <= limits.StopNew && level < 1 {
+			level = 1
+		}
+	}
+	r.quota[name] = observation
+	return level
+}
+
+// QuotaRejected records an upstream exhaustion without replaying the request.
+func (s *source) QuotaRejected(reset time.Time) {
+	s.router.mu.Lock()
+	defer s.router.mu.Unlock()
+	observation := s.router.quota[s.name]
+	observation.exhaustedUnknown = !reset.After(time.Now())
+	if observation.exhaustedUnknown {
+		reset = permanentlyUnavailable
+	}
+	observation.checkedAt = time.Now()
+	observation.exhaustedUntil = reset
+	s.router.quota[s.name] = observation
+	if s.key != "" {
+		s.router.rejectedKeys[s.key] = true
+	}
+}
+
+// AllowTurn checks quota for each inference turn on an existing socket.
+func (s *source) AllowTurn(ctx context.Context) bool {
+	if !s.router.lockSelection(ctx) {
+		return false
+	}
+	defer s.router.mu.Unlock()
+	allowed := s.router.quotaLevel(ctx, s.name, s.Client, s.group) < 2
+	if !allowed && s.key != "" {
+		s.router.rejectedKeys[s.key] = true
+	}
+	return allowed
 }

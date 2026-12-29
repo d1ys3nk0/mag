@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/affinity"
+	"github.com/d1ys3nk0/mag/internal/clientkey"
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
@@ -68,10 +70,10 @@ func TestRemovedMemberAndMissingIdentity(t *testing.T) {
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
 	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
-	if _, code := route.Select(context.Background(), http.Header{}); code != http.StatusBadRequest {
+	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"x"}}); code != 0 {
 		t.Fatal(code)
 	}
-	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{"x"}}); code != 0 {
+	if _, code := route.Select(context.Background(), http.Header{}); code != 0 {
 		t.Fatal(code)
 	}
 	cfg.Groups["default"] = config.Group{Subscriptions: []string{"b"}}
@@ -194,6 +196,7 @@ func TestUnavailableMemberRecoversWithoutSwitchingPinnedConversation(t *testing.
 	if !ok {
 		t.Fatal("source cannot report an outage")
 	}
+	checksBeforeOutage := a.checks.Load()
 	notifier.Unavailable()
 	if _, code := selectID("pinned"); code != http.StatusServiceUnavailable {
 		t.Fatalf("pinned unavailable: %d", code)
@@ -206,7 +209,7 @@ func TestUnavailableMemberRecoversWithoutSwitchingPinnedConversation(t *testing.
 	if h.Get("Chatgpt-Account-Id") != "b" {
 		t.Fatal("new dialog did not skip unavailable subscription")
 	}
-	if a.checks.Load() != 0 {
+	if a.checks.Load() != checksBeforeOutage {
 		t.Fatal("revalidated before cooldown")
 	}
 	time.Sleep(5200 * time.Millisecond)
@@ -219,7 +222,7 @@ func TestUnavailableMemberRecoversWithoutSwitchingPinnedConversation(t *testing.
 			t.Fatalf("recovery: %d", code)
 		}
 	}
-	if got := a.checks.Load(); got != 1 {
+	if got := a.checks.Load(); got <= checksBeforeOutage {
 		t.Fatalf("revalidations: %d", got)
 	}
 }
@@ -543,5 +546,116 @@ func TestSelectionDoesNotWaitForHeldAffinityFileAfterCancellation(t *testing.T) 
 	case <-c.entered:
 		t.Fatal("canceled selection invoked the provider")
 	default:
+	}
+}
+
+type quotaClient struct {
+	fake
+	used float64
+}
+
+func (f *quotaClient) Status(context.Context) (provider.Status, error) {
+	return provider.Status{Windows: []provider.Window{{DurationSeconds: 18000, UsedPercent: f.used, ResetsAt: time.Now().Add(time.Hour)}}}, nil
+}
+func TestQuotaBoundariesAndRecovery(t *testing.T) {
+	a := &quotaClient{fake: fake{"a"}}
+	b := &quotaClient{fake: fake{"b"}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: a}, "b": {Client: b}}}
+	r := router.New(cfg, reg)
+	route, _ := r.Resolve("POST", "/default/v1/responses")
+	selectID := func(id string) int {
+		_, code := route.Select(context.Background(), http.Header{"Thread-Id": []string{id}})
+		return code
+	}
+	if code := selectID("a"); code != 0 {
+		t.Fatal(code)
+	}
+	if code := selectID("b"); code != 0 {
+		t.Fatal(code)
+	}
+	a.used, b.used = 90, 94
+	r = router.New(cfg, reg)
+	route, _ = r.Resolve("POST", "/default/v1/responses")
+	if code := selectID("a"); code != 0 {
+		t.Fatalf("existing: %d", code)
+	}
+	if code := selectID("new"); code != 429 {
+		t.Fatalf("new: %d", code)
+	}
+	a.used = 95
+	r = router.New(cfg, reg)
+	route, _ = r.Resolve("POST", "/default/v1/responses")
+	if code := selectID("a"); code != 429 {
+		t.Fatalf("at rejection: %d", code)
+	}
+	if code := selectID("b"); code != 0 {
+		t.Fatalf("other existing: %d", code)
+	}
+	a.used = 89
+	r = router.New(cfg, reg)
+	route, _ = r.Resolve("POST", "/default/v1/responses")
+	if code := selectID("a"); code != 0 {
+		t.Fatalf("recovered binding: %d", code)
+	}
+	if code := selectID("new"); code != 0 {
+		t.Fatalf("recovered assignment: %d", code)
+	}
+}
+
+func TestKeyBindingReassignsAfterQuotaRejection(t *testing.T) {
+	root := t.TempDir()
+	keys := clientkey.Open(root)
+	_, secret, err := keys.Create("test", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a", "b"}}}}
+	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
+	makeRoute := func() (proxy.Route, context.Context) {
+		r := router.New(cfg, reg)
+		req := httptest.NewRequest("POST", "/default/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		admitted, _ := r.AdmitKey(keys, httptest.NewRecorder(), req)
+		if admitted == nil {
+			t.Fatal("key not admitted")
+		}
+		route, code := r.Resolve("POST", "/default/v1/responses")
+		if code != 0 {
+			t.Fatal(code)
+		}
+		return route, admitted.Context()
+	}
+	route, ctx := makeRoute()
+	pick := func() proxy.Source {
+		source, code := route.Select(ctx, http.Header{})
+		if code != 0 {
+			t.Fatalf("select: %d", code)
+		}
+		return source
+	}
+	account := func(source proxy.Source) string {
+		h, _, err := source.Authorization(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Get("Chatgpt-Account-Id")
+	}
+	first := pick()
+	if account(first) != "a" || account(pick()) != "a" {
+		t.Fatal("key did not remain bound")
+	}
+	route, ctx = makeRoute()
+	first = pick()
+	if account(first) != "a" {
+		t.Fatal("binding lost on restart")
+	}
+	first.(interface{ QuotaRejected(time.Time) }).QuotaRejected(time.Now().Add(time.Hour))
+	if got := account(pick()); got != "b" {
+		t.Fatalf("replacement: %s", got)
+	}
+	route, ctx = makeRoute()
+	if got := account(pick()); got != "b" {
+		t.Fatalf("replacement lost on restart: %s", got)
 	}
 }

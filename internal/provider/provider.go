@@ -38,9 +38,10 @@ type Status struct {
 }
 
 type Window struct {
-	Name        string    `json:"name"`
-	UsedPercent float64   `json:"used_percent"`
-	ResetsAt    time.Time `json:"resets_at"`
+	DurationSeconds int64     `json:"duration_seconds,omitempty"`
+	Name            string    `json:"name"`
+	UsedPercent     float64   `json:"used_percent"`
+	ResetsAt        time.Time `json:"resets_at"`
 }
 
 // CredentialMaintainer keeps a locked subscription's credentials current until cancellation.

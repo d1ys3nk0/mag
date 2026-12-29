@@ -41,6 +41,7 @@ type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }
 type Group struct {
+	Quota               Quota               `yaml:"quota" json:"quota,omitempty"`
 	ResponsesHTTPCompat *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
 	Subscriptions       []string            `yaml:"subscriptions" json:"subscriptions"`
 	Upstreams           []string            `yaml:"upstreams" json:"upstreams,omitempty"`
@@ -165,6 +166,9 @@ func Load(path string) (*Config, error) {
 	for name, group := range c.Groups {
 		if !groupName.MatchString(name) {
 			return nil, fmt.Errorf("invalid group name %q", name)
+		}
+		if err := group.Quota.validate(); err != nil {
+			return nil, fmt.Errorf("group %q: %w", name, err)
 		}
 		if group.Strategy != "round-robin" {
 			return nil, fmt.Errorf("group %q: strategy must be round-robin", name)

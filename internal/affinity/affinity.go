@@ -88,6 +88,7 @@ type sessionBinding struct {
 	Threads    []string `json:"threads,omitempty"`
 }
 type groupBindings struct {
+	Keys     map[string]Binding        `json:"keys,omitempty"`
 	Threads  map[string]Binding        `json:"threads"`
 	Sessions map[string]sessionBinding `json:"sessions"`
 }
@@ -299,4 +300,57 @@ func lockGroup(ctx context.Context, fd int) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// ReconcileKey resolves a per-key binding, allowing the caller to replace it.
+func (s *Store) ReconcileKey(ctx context.Context, group, key string, choose func(*Binding) (Binding, error)) (Binding, error) {
+	if key == "" {
+		return Binding{}, errors.New("key is required")
+	}
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return Binding{}, err
+	}
+	groupKey := hashID("group", group)
+	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return Binding{}, err
+	}
+	defer lock.Close()
+	if err := lockGroup(ctx, int(lock.Fd())); err != nil {
+		return Binding{}, err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	path := filepath.Join(s.dir, "group-"+groupKey+".json")
+	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}, Keys: map[string]Binding{}}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if json.Unmarshal(raw, &doc) != nil || doc.Threads == nil || doc.Sessions == nil {
+			return Binding{}, errors.New("invalid affinity group")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Binding{}, err
+	}
+	if doc.Keys == nil {
+		doc.Keys = map[string]Binding{}
+	}
+	id := hashID("key", key)
+	old, found := doc.Keys[id]
+	var existing *Binding
+	if found {
+		existing = &old
+	}
+	b, err := choose(existing)
+	if err != nil {
+		return Binding{}, err
+	}
+	if b.Subscription == "" || b.Account == "" {
+		return Binding{}, errors.New("invalid affinity binding")
+	}
+	if !found || b != old {
+		doc.Keys[id] = b
+		if err := writeGroup(s.dir, path, doc); err != nil {
+			return Binding{}, err
+		}
+	}
+	return b, nil
 }
