@@ -19,10 +19,15 @@ import (
 
 func (m allowedModel) Lists(id string) bool { return m.Allows(id) }
 
+type attributedSource struct{ source }
+
+func (attributedSource) GroupName() string        { return "team" }
+func (attributedSource) SubscriptionName() string { return "primary" }
+
 func observedProxy(upstream *httptest.Server, events chan<- metrics.Event) http.Handler {
 	target, _ := url.Parse(upstream.URL)
 	return proxy.NewObservedRouter(func(_, path string) (proxy.Route, int) {
-		return proxy.Route{Path: path, Target: target, Models: allowedModel("allowed"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: path, Target: target, Models: allowedModel("allowed"), Select: func(context.Context, http.Header) (proxy.Source, int) { return attributedSource{source{target}}, 0 }}, 0
 	}, "", func(_ context.Context, e metrics.Event) { events <- e })
 }
 
@@ -66,7 +71,7 @@ func TestHTTPUsageReportsTerminalEventOnce(t *testing.T) {
 				t.Fatalf("recorded %d turns", len(events))
 			}
 			e := <-events
-			if e.Model != "allowed" || e.Outcome != tc.outcome || (e.Usage != nil) != tc.hasUsage || (e.FirstToken > 0) != tc.hasFirstToken {
+			if e.Group != "team" || e.Subscription != "primary" || e.Model != "allowed" || e.Outcome != tc.outcome || (e.Usage != nil) != tc.hasUsage || (e.FirstToken > 0) != tc.hasFirstToken {
 				t.Fatalf("unexpected event: %+v", e)
 			}
 			if tc.hasUsage && (e.Usage["input"] != 3 || e.Usage["output"] != 5 || e.Usage["cached_input"] != 1 || e.Usage["reasoning"] != 2) {
@@ -129,6 +134,8 @@ func TestWebSocketCountsTurnsAndDisconnectSeparately(t *testing.T) {
 		}
 	}
 	if !collected[0].Connection || collected[0].Outcome != "success" ||
+		collected[1].Group != "team" || collected[1].Subscription != "primary" ||
+		collected[2].Group != "team" || collected[2].Subscription != "primary" ||
 		collected[1].Outcome != "success" || collected[1].Usage["output"] != 7 ||
 		collected[2].Outcome != "canceled" || collected[2].Usage != nil || len(events) != 0 {
 		t.Fatalf("unexpected records: %+v", collected)

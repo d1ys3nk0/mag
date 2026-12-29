@@ -34,6 +34,7 @@ type Session struct {
 type Event struct {
 	Identity
 	Model, Transport, Outcome string
+	Group, Subscription       string
 	Connection                bool
 	Usage                     map[string]uint64
 	Duration, FirstToken      time.Duration
@@ -96,14 +97,22 @@ type record struct {
 	Totals totals
 }
 
+type subscriptionSeries struct{ Group, Subscription string }
+type subscriptionRecord struct {
+	Series   subscriptionSeries
+	Requests uint64
+	Tokens   map[string]uint64
+}
+
 type Store struct {
-	mu       sync.Mutex
-	lock     *os.File
-	dir      string
-	values   map[series]totals
-	failures uint64
-	blocked  bool
-	dirty    bool
+	mu            sync.Mutex
+	lock          *os.File
+	dir           string
+	values        map[series]totals
+	subscriptions map[subscriptionSeries]subscriptionRecord
+	failures      uint64
+	blocked       bool
+	dirty         bool
 }
 
 func Open(dir string) (*Store, error) {
@@ -115,7 +124,7 @@ func Open(dir string) (*Store, error) {
 		lock.Close()
 		return nil, fmt.Errorf("usage statistics writer locked: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock, values: make(map[series]totals)}
+	store := &Store{dir: dir, lock: lock, values: make(map[series]totals), subscriptions: make(map[subscriptionSeries]subscriptionRecord)}
 	raw, err := os.ReadFile(filepath.Join(dir, "usage-totals.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return store, nil
@@ -125,8 +134,9 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	var snapshot struct {
-		Version int
-		Records []record
+		Version       int
+		Records       []record
+		Subscriptions []subscriptionRecord
 	}
 	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Version != 1 {
 		lock.Close()
@@ -138,6 +148,13 @@ func Open(dir string) (*Store, error) {
 			return nil, errors.New("duplicate usage totals")
 		}
 		store.values[row.Series] = row.Totals
+	}
+	for _, row := range snapshot.Subscriptions {
+		if _, exists := store.subscriptions[row.Series]; exists {
+			lock.Close()
+			return nil, errors.New("duplicate subscription totals")
+		}
+		store.subscriptions[row.Series] = row
 	}
 	return store, nil
 }
@@ -182,6 +199,21 @@ func (s *Store) Record(e Event) error {
 		next.FirstToken.add(e.FirstToken.Seconds())
 	}
 	s.values[k] = next
+	if !e.Connection && e.Group != "" && e.Subscription != "" {
+		key := subscriptionSeries{e.Group, e.Subscription}
+		row := s.subscriptions[key]
+		row.Series = key
+		row.Requests++
+		if row.Tokens == nil {
+			row.Tokens = make(map[string]uint64)
+		}
+		for _, kind := range []string{"input", "output", "cached_input", "reasoning"} {
+			if n, ok := e.Usage[kind]; ok {
+				row.Tokens[kind] += n
+			}
+		}
+		s.subscriptions[key] = row
+	}
 	err := s.save()
 	s.dirty = err != nil
 	if s.dirty {
@@ -192,11 +224,15 @@ func (s *Store) Record(e Event) error {
 
 func (s *Store) save() error {
 	snapshot := struct {
-		Version int
-		Records []record
+		Version       int
+		Records       []record
+		Subscriptions []subscriptionRecord
 	}{Version: 1, Records: make([]record, 0, len(s.values))}
 	for k, v := range s.values {
 		snapshot.Records = append(snapshot.Records, record{k, v})
+	}
+	for _, row := range s.subscriptions {
+		snapshot.Subscriptions = append(snapshot.Subscriptions, row)
 	}
 	f, err := os.CreateTemp(s.dir, ".usage-totals-*")
 	if err != nil {
@@ -231,6 +267,11 @@ func (s *Store) write(w io.Writer) {
 	s.mu.Lock()
 	values := maps.Clone(s.values)
 	failures := s.failures
+	subscriptions := make([]subscriptionRecord, 0, len(s.subscriptions))
+	for _, row := range s.subscriptions {
+		row.Tokens = maps.Clone(row.Tokens)
+		subscriptions = append(subscriptions, row)
+	}
 	s.mu.Unlock()
 	owners := make(map[series]totals)
 	var out strings.Builder
@@ -252,6 +293,16 @@ func (s *Store) write(w io.Writer) {
 		}
 		for _, name := range []string{"request_duration_seconds", "time_to_first_token_seconds"} {
 			fmt.Fprintf(w, "# TYPE %s%s histogram\n", prefix, name)
+		}
+	}
+	fmt.Fprintln(w, "# TYPE mag_subscription_requests_total counter")
+	fmt.Fprintln(w, "# TYPE mag_subscription_tokens_total counter")
+	for _, row := range subscriptions {
+		labels := map[string]string{"group": row.Series.Group, "subscription": row.Series.Subscription}
+		sample(w, "mag_subscription_requests_total", strconv.FormatUint(row.Requests, 10), labels)
+		for kind, count := range row.Tokens {
+			labels["token_kind"] = kind
+			sample(w, "mag_subscription_tokens_total", strconv.FormatUint(count, 10), labels)
 		}
 	}
 	fmt.Fprintln(w, "# TYPE mag_usage_persistence_errors_total counter")

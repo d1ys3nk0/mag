@@ -252,6 +252,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if observed != nil {
+		observed.group, observed.subscription = subscriptionIdentity(source)
+	}
+
 	if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		http.Error(w, "mag: invalid provider destination", http.StatusBadGateway)
 		return

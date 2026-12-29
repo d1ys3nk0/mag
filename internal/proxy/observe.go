@@ -22,12 +22,13 @@ const observationLimit = 1 << 20
 type Recorder func(context.Context, metrics.Event)
 
 type turn struct {
-	start   time.Time
-	first   time.Duration
-	model   string
-	usage   map[string]uint64
-	outcome string
-	session *metrics.Session
+	start               time.Time
+	first               time.Duration
+	model               string
+	usage               map[string]uint64
+	outcome             string
+	session             *metrics.Session
+	group, subscription string
 }
 
 type usageEnvelope struct {
@@ -108,7 +109,7 @@ func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback str
 	if t.session != nil {
 		t.session.Started = t.start
 	}
-	rec(ctx, metrics.Event{Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
+	rec(ctx, metrics.Event{Group: t.group, Subscription: t.subscription, Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
 		Usage: t.usage, Duration: time.Since(t.start), FirstToken: t.first})
 }
 
@@ -294,17 +295,18 @@ type warmupContext struct {
 }
 
 type wsObservation struct {
-	metadata    *sessionObservation
-	warmups     [64]warmupContext
-	warmupNext  int
-	settled     [64]string
-	settledNext int
-	mu          sync.Mutex
-	ctx         context.Context
-	record      Recorder
-	models      modelPolicy
-	pending     []*wsTurn
-	ended       bool
+	group, subscription string
+	metadata            *sessionObservation
+	warmups             [64]warmupContext
+	warmupNext          int
+	settled             [64]string
+	settledNext         int
+	mu                  sync.Mutex
+	ctx                 context.Context
+	record              Recorder
+	models              modelPolicy
+	pending             []*wsTurn
+	ended               bool
 }
 
 func listedModel(models modelPolicy, id string) bool {
@@ -325,7 +327,7 @@ func (s *wsObservation) start(payload []byte) bool {
 	if !listedModel(s.models, model) {
 		model = ""
 	}
-	t := &wsTurn{turn: turn{start: time.Now(), model: model}}
+	t := &wsTurn{turn: turn{start: time.Now(), model: model, group: s.group, subscription: s.subscription}}
 	if s.metadata != nil {
 		metadata := s.metadata.parse(payload)
 		if metadata.warmup {
@@ -415,4 +417,14 @@ func (s *wsObservation) finish(outcome string) {
 		t.finish(s.ctx, s.record, "websocket", outcome)
 	}
 	s.pending = nil
+}
+
+func subscriptionIdentity(source Source) (string, string) {
+	if identity, ok := source.(interface {
+		GroupName() string
+		SubscriptionName() string
+	}); ok {
+		return identity.GroupName(), identity.SubscriptionName()
+	}
+	return "", ""
 }

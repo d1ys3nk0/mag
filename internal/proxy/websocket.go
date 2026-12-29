@@ -124,6 +124,10 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 
 		first = payload
 	}
+	observation.group, observation.subscription = subscriptionIdentity(source)
+	for _, pending := range observation.pending {
+		pending.group, pending.subscription = observation.group, observation.subscription
+	}
 	if r.Context().Err() != nil {
 		return
 	}

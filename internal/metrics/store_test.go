@@ -42,3 +42,35 @@ func TestTotalsSurviveRestartAndRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionTotalsSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Event{
+		{Identity: Identity{KeyID: "one"}, Group: "team", Subscription: "primary", Usage: map[string]uint64{"input": 5}},
+		{Identity: Identity{KeyID: "two"}, Group: "team", Subscription: "primary"},
+		{Identity: Identity{KeyID: "one"}, Group: "team", Subscription: "primary", Connection: true},
+	} {
+		if err := s.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{`mag_subscription_requests_total{group="team",subscription="primary"} 2`, `mag_subscription_tokens_total{group="team",subscription="primary",token_kind="input"} 5`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing %s in %s", want, w.Body.String())
+		}
+	}
+}
