@@ -110,7 +110,7 @@ func (r *Router) WriteSubscriptionMetrics(w io.Writer) {
 				allowed bool
 			}{{"new", available && level < 1}, {"existing", available && level < 2}} {
 				value := "0"
-				if available && o.checkedAt.IsZero() {
+				if available && len(o.windows) == 0 && !now.Before(o.exhaustedUntil) {
 					value = "NaN"
 				} else if scope.allowed {
 					value = "1"
