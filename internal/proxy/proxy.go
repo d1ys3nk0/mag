@@ -1,9 +1,10 @@
-// Package proxy forwards provider traffic without interpreting its payload.
+// Package proxy forwards provider traffic and adapts supported API formats.
 package proxy
 
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +44,8 @@ func New(source Source, key string) http.Handler {
 
 // Route describes a validated route and its subscription selection.
 type Route struct {
-	Local map[string]Endpoint
+	Local    map[string]Endpoint
+	GroupAPI bool
 	// DeferredWebSocket permits canonical first-frame identity for a pooled upgrade.
 	DeferredWebSocket bool
 
@@ -110,6 +113,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: Responses API compatibility mode is HTTP-only", http.StatusBadRequest)
 		return
 	}
+	generationRequest := r.Method == http.MethodPost
+	chat := generationRequest && route.Path == "/v1/chat/completions"
+	responses := generationRequest && route.Path == "/v1/responses"
+	compact := generationRequest && route.Path == "/v1/responses/compact"
+	localOperation := route.Path == "/v1/embeddings" || route.Path == "/v1/audio/transcriptions"
 	var observed *turn
 	var body *observedBody
 	var recorded, monitorForwarded bool
@@ -127,7 +135,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			recorded = true
 		}
 	}
-	if h.record != nil && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
+	if h.record != nil && (responses || compact || chat) {
 		observed = &turn{start: time.Now()}
 		defer func() {
 			outcome := "error"
@@ -144,10 +152,23 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var model string
-	compat := route.ResponsesHTTPCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
-	if (route.Models != nil || route.Local != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
-		if status := inspectRequest(r, route.Models, &model, compat || route.Local != nil); status != 0 {
+	responsesCompat := responses && (route.ResponsesHTTPCompat || (route.GroupAPI && !isCodexRequest(r)))
+	if route.Local != nil && generationRequest {
+		if status := inspectLocalRequest(r, route.Models, &model); status != 0 {
 			http.Error(w, http.StatusText(status), status)
+			return
+		}
+	} else if chat || responsesCompat || (route.Models != nil && (responses || compact)) {
+		status := inspectRequest(r, route.Models, &model, responsesCompat || chat)
+		if status == 0 && model == "" && (chat || responsesCompat) {
+			status = http.StatusBadRequest
+		}
+		if status != 0 {
+			if chat || responsesCompat {
+				writeAPIError(w, status)
+			} else {
+				http.Error(w, http.StatusText(status), status)
+			}
 			return
 		}
 	}
@@ -157,19 +178,40 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unknown model", http.StatusNotFound)
 		return
 	}
+	if (local && !endpoint.Model.Supports(route.Path)) || (!local && localOperation) {
+		http.Error(w, "mag: model does not support this operation", http.StatusBadRequest)
+		return
+	}
 	if observed != nil && (local || listedModel(route.Models, model)) {
 		observed.model = model
 	}
-	compatStreamRequested := false
+	chatCompat := chat && !local
+	compat := !local && (chat || responsesCompat)
+	var compatStreamRequested, chatStreamRequested, chatIncludeUsage bool
 	if compat {
 		if h.monitor && observed != nil {
 			// The adapter removes client_metadata from the forwarded payload.
 			capture = captureRequest(r)
 		}
 		var status int
+		if chatCompat {
+			// A mixed route initially preserves the encoding for a possible local destination.
+			if route.Local != nil {
+				status = inspectRequest(r, nil, nil, true)
+			}
+			if status == 0 {
+				chatStreamRequested, chatIncludeUsage, status = normalizeChatCompletionsRequest(r)
+			}
+		} else if route.Local != nil {
+			status = inspectRequest(r, nil, nil, true)
+		}
+		if status != 0 {
+			writeAPIError(w, status)
+			return
+		}
 		compatStreamRequested, status = normalizeResponsesHTTPRequest(r)
 		if status != 0 {
-			http.Error(w, http.StatusText(status), status)
+			writeAPIError(w, status)
 			return
 		}
 	}
@@ -194,10 +236,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		source, auth, generation, status = authorizeRoute(r.Context(), route, r.Header)
 		if status == 0 && route.Local != nil {
-			target, status = source.Target(r.Method, route.Path)
+			path := route.Path
+			if chatCompat {
+				path = "/v1/responses"
+			}
+			target, status = source.Target(r.Method, path)
 		}
 		if status != 0 {
-			http.Error(w, http.StatusText(status), status)
+			if compat || status == http.StatusTooManyRequests {
+				writeAPIError(w, status)
+			} else {
+				http.Error(w, http.StatusText(status), status)
+			}
 			return
 		}
 	}
@@ -211,7 +261,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
 	}
-	if h.monitor && observed != nil && route.Path == "/v1/responses" {
+	if h.monitor && observed != nil && (responses || chat) {
 		session = observeSession(r)
 		if capture == nil {
 			capture = captureRequest(r)
@@ -244,32 +294,57 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for name, values := range auth {
 				pr.Out.Header[name] = append([]string(nil), values...)
 			}
-			if observed != nil {
+			if observed != nil || compat {
 				pr.Out.Header.Del("Accept-Encoding")
+			}
+			if route.GroupAPI && route.Path == "/v1/models" {
+				query := pr.Out.URL.Query()
+				query.Del("type")
+				pr.Out.URL.RawQuery = query.Encode()
+				pr.Out.Header.Del("If-None-Match")
+				pr.Out.Header.Del("If-Modified-Since")
 			}
 			if _, ok := pr.Out.Header["User-Agent"]; !ok {
 				pr.Out.Header["User-Agent"] = nil
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
-			if compat {
+			if route.Path != "/v1/models" && response.StatusCode == http.StatusTooManyRequests {
+				notifyQuotaRejected(source, retryAfterTime(response.Header.Get("Retry-After")))
+			}
+			if compat && response.StatusCode != http.StatusNoContent {
 				if err := prepareCompatStream(response); err != nil {
 					return err
 				}
 			}
-			if route.Models != nil && r.Method == http.MethodGet && route.Path == "/v1/models" && response.StatusCode >= 200 && response.StatusCode < 300 {
-				if err := filterCatalog(response, route.Models); err != nil {
+			if r.Method == http.MethodGet && route.Path == "/v1/models" && response.StatusCode == http.StatusOK {
+				var err error
+				if route.GroupAPI {
+					err = formatCatalog(response, r, route.Models)
+				} else if route.Models != nil {
+					err = filterCatalog(response, route.Models)
+				}
+				if err != nil {
 					return err
 				}
 			}
-			if observed != nil {
-				if response.StatusCode >= 200 && response.StatusCode < 300 {
-					body = observeBody(response, observed, func() { finish("success") })
-					response.Body = body
+			_, tracksQuota := source.(interface{ QuotaRejected(time.Time) })
+			if response.StatusCode >= 200 && response.StatusCode < 300 && (observed != nil || (tracksQuota && (chat || responses || compact))) {
+				body = observeBody(response, observed, func() { finish("success") })
+				if tracksQuota {
+					observeQuota(body, source)
 				}
+				response.Body = body
 			}
-			if compat {
-				if err := compatResponse(response, compatStreamRequested, []string{strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), strings.TrimPrefix(auth.Get("Authorization"), "Bearer ")}); err != nil {
+			if compat && response.StatusCode != http.StatusNoContent {
+				secrets := []string{strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), strings.TrimPrefix(auth.Get("Authorization"), "Bearer ")}
+				var err error
+				if chatCompat {
+					err = chatCompletionsResponse(response, chatStreamRequested, chatIncludeUsage, secrets)
+				} else {
+					err = compatResponse(response, compatStreamRequested, secrets)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -284,7 +359,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if source != nil && response.StatusCode == http.StatusUnauthorized {
 				source.Invalidate(generation)
 			}
-			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+			if response.StatusCode >= 500 {
 				notifyUnavailable(source)
 			}
 			return nil
@@ -316,6 +391,36 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	p.ServeHTTP(w, r)
+}
+
+func writeAPIError(w http.ResponseWriter, status int) {
+	kind := "invalid_request_error"
+	if status == http.StatusTooManyRequests {
+		kind = "rate_limit_error"
+	} else if status >= 500 {
+		kind = "server_error"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{
+		"message": http.StatusText(status), "type": kind,
+	}})
+}
+
+func retryAfterTime(value string) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return time.Now().Add(time.Duration(seconds) * time.Second)
+	}
+	reset, _ := http.ParseTime(value)
+	return reset
+}
+
+func notifyQuotaRejected(source Source, reset time.Time) {
+	if observer, ok := source.(interface{ QuotaRejected(time.Time) }); ok {
+		observer.QuotaRejected(reset)
+		return
+	}
+	notifyUnavailable(source)
 }
 
 type upgradeBody struct {

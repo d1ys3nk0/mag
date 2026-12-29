@@ -79,7 +79,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		typ, valid := fieldString(payload, "type")
 		identity, err = readFrameIdentity(payload)
 		if kind != websocket.TextMessage || !valid || typ != "response.create" || err != nil ||
-			(identity.thread == "" && identity.session == "") || !allowsFrameModel(payload, models) {
+			(!route.GroupAPI && identity.thread == "" && identity.session == "") || !allowsFrameModel(payload, models) {
 			closeWebSocketPolicy(client, "invalid initial response.create")
 			return
 		}
@@ -173,7 +173,9 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	if err != nil {
 		if response != nil {
 			defer response.Body.Close()
-			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+			if response.StatusCode == http.StatusTooManyRequests {
+				notifyQuotaRejected(source, retryAfterTime(response.Header.Get("Retry-After")))
+			} else if response.StatusCode >= 500 {
 				notifyUnavailable(source)
 			}
 			if response.StatusCode == http.StatusUnauthorized {
@@ -270,6 +272,9 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				return
 			}
 			if kind == websocket.TextMessage {
+				if isWebSocketQuotaError(payload) {
+					notifyQuotaRejected(source, time.Time{})
+				}
 				observation.observe(payload)
 			}
 			if err := client.WriteMessage(kind, payload); err != nil {
@@ -310,6 +315,10 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 		if typ == "response.create" {
 			if !allowsFrameModel(payload, models) {
 				_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "model denied"), time.Now().Add(time.Second))
+				break
+			}
+			if quota, ok := source.(interface{ AllowTurn(context.Context) bool }); ok && !quota.AllowTurn(r.Context()) {
+				closeWebSocketPolicy(client, "subscription quota reached")
 				break
 			}
 		}
@@ -361,6 +370,35 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 	_ = upstream.Close()
 	_ = client.Close()
 	<-done
+}
+
+func isWebSocketQuotaError(payload []byte) bool {
+	if kind, ok := fieldString(payload, "type"); !ok || (kind != "error" && kind != "response.failed") {
+		return false
+	}
+	type quotaError struct {
+		Code string `json:"code"`
+	}
+	var event struct {
+		Status   int        `json:"status"`
+		Error    quotaError `json:"error"`
+		Response struct {
+			Error quotaError `json:"error"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(payload, &event) != nil {
+		return false
+	}
+	if event.Status == http.StatusTooManyRequests {
+		return true
+	}
+	for _, issue := range []quotaError{event.Error, event.Response.Error} {
+		switch issue.Code {
+		case "usage_limit_reached", "rate_limit_exceeded", "insufficient_quota":
+			return true
+		}
+	}
+	return false
 }
 
 type webSocketMessage struct {

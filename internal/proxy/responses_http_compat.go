@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-var compatAllowed = map[string]bool{"model": true, "input": true, "instructions": true, "stream": true, "store": true, "include": true, "tools": true, "tool_choice": true, "reasoning": true, "previous_response_id": true, "truncation": true}
+var compatAllowed = map[string]bool{"model": true, "input": true, "instructions": true, "stream": true, "store": true, "include": true, "tools": true, "tool_choice": true, "reasoning": true, "previous_response_id": true, "truncation": true, "max_output_tokens": true}
 
 func normalizeResponsesHTTPRequest(r *http.Request) (bool, int) {
 	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && enc != "identity" {

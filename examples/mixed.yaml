@@ -7,34 +7,51 @@ subscriptions:
   work:
     provider: chatgpt
 upstreams:
-  primary:
+  gpu-chat:
     provider: openai-compatible
     base_url: https://inference.example.com/v1
     api_key_env: MAG_UPSTREAM_PRIMARY_KEY
-    wire_api: responses
     models:
-      local-reasoner:
-        display_name: Local Reasoner
-        context_window: 32768
-        reasoning_efforts: [low, medium, high]
-        default_reasoning_effort: low
+      qwen4-35b-a3b-unbound-mxfp8-ple-q8_0:
+        type: chat
+        operations: [responses, chat_completions]
+        display_name: Qwen4 35B A3B Unbound
+        context_window: 262144
         input_modalities: [text]
         tools: true
-  secondary:
+      muse-glimmer-1.5-30b-mxfp8:
+        type: chat
+        operations: [responses, chat_completions]
+        display_name: Muse Glimmer 1.5 30B
+        context_window: 262144
+        input_modalities: [text]
+        tools: true
+  gpu-embeddings:
     provider: openai-compatible
-    base_url: https://other-inference.example.com/v1
-    api_key_env: MAG_UPSTREAM_SECONDARY_KEY
-    wire_api: responses
+    base_url: https://embeddings.example.com/v1
+    api_key_env: MAG_UPSTREAM_EMBEDDINGS_KEY
     models:
-      local-instruct:
-        display_name: Local Instruct
-        context_window: 8192
-        input_modalities: [text]
-        tools: true
+      qwen3-embedding-0.6b:
+        type: embedding
+  gpu-transcription:
+    provider: openai-compatible
+    base_url: https://transcription.example.com/v1
+    api_key_env: MAG_UPSTREAM_TRANSCRIPTION_KEY
+    models:
+      whisper-large-v3:
+        type: transcription
 groups:
-  codex:
+  work:
     subscriptions: [work]
-    upstreams: [primary, secondary]
+    upstreams: [gpu-chat, gpu-embeddings, gpu-transcription]
     strategy: round-robin
     models:
-      only: [gpt-6.3-astra, local-reasoner, local-instruct]
+      only:
+        - gpt-6-luna
+        - gpt-6.1-terra
+        - gpt-6.2-sol
+        - gpt-6.3-astra
+        - qwen4-35b-a3b-unbound-mxfp8-ple-q8_0
+        - muse-glimmer-1.5-30b-mxfp8
+        - qwen3-embedding-0.6b
+        - whisper-large-v3

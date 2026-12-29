@@ -21,6 +21,12 @@ MAG_TEST_CODEX=1 MAG_TEST_CODEX_WEBSOCKET=1 go test -race -count=1 -run '^TestCo
 
 The checks give isolated Codex processes a scoped MAG key through `env_key` and configure an explicit group URL. The HTTP check exercises a scripted tool call, reasoning, continuation, compaction and resume. The WebSocket check requires an upstream upgrade. Both use a synthetic upstream. Provider tests cover model discovery and the dedicated compact route directly against a local server. Keep real credentials, request bodies and transcripts out of fixtures and logs.
 
+Run the OpenCode v2 check with an installed CLI. It discovers the model through the OpenAI catalog, then uses a scripted read tool and checks that MAG forwards its result through ChatGPT Responses translation. The client runs with a temporary home and a synthetic upstream.
+
+```sh
+MAG_TEST_OPENCODE=1 go test -race -count=1 -run '^TestOpenCodeGroupedToolTurn$' -v ./internal/proxy
+```
+
 Before claiming live compatibility, use a dedicated authorized test profile and a disposable workspace. Record the Codex version and model. Compare a new conversation, model discovery, reasoning, a read-only tool call, continuation, cancellation, resume and compaction with direct Codex. Record transport, route, outcome and any differences. If a request is incompatible, preserve the error and investigate client configuration. Never normalize the payload to make a check pass.
 
 ### Self-hosted compatibility

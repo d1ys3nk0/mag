@@ -1,6 +1,6 @@
 # Model Access Gateway
 
-MAG exposes OpenAI-compatible endpoints backed by named ChatGPT subscriptions and self-hosted Responses API servers. It manages sign-in, token refresh, subscription selection and conversation affinity for ChatGPT. Codex controls the model, reasoning, tools, history and retries. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
+MAG serves chat, embeddings and speech-to-text through group-scoped OpenAI-compatible endpoints. Groups can combine ChatGPT subscriptions with self-hosted inference servers. MAG manages ChatGPT sign-in, token refresh, subscription selection and conversation affinity. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
 
 ## Configure and run
 
@@ -51,15 +51,31 @@ groups:
 
 `models` must contain exactly one of `only` and `deny`. The two rules are mutually exclusive. Omitting `models` allows all models. Literals match the entire model name exactly. Regex entries use Go RE2 syntax and also match the entire name, so `o[0-9]+` matches `o12` and does not match `prefix-o12`. Empty entries, duplicates, invalid expressions and expressions that match an empty string are rejected, with universal patterns such as `.*` permitted. Model restrictions filter model discovery and inspect inference requests, rejecting a disallowed model. Malformed or unsupported restricted catalogs fail closed. Restricted WebSocket sessions close with code 1008 for invalid, unsupported or disallowed messages, and oversized messages close with code 1009.
 
-For HTTP clients that use the OpenAI Responses API with a ChatGPT backend, set `responses_http_compat: true` on a dedicated group to enable request and response adaptation. MAG selects the mode by URL group. It normalizes supported `POST /v1/responses` requests, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client's `stream` setting. The mode rejects WebSocket upgrades. Use direct forwarding for native Codex groups. Validate the integration and cancellation behavior before retiring an existing adapter.
+## Group API
+
+Set the client base URL to `http://127.0.0.1:8080/<group>/v1` and use the group's scoped MAG bearer key.
+
+| Method and path relative to the group base | Models |
+| --- | --- |
+| `POST /responses` | ChatGPT and configured local chat models |
+| `POST /chat/completions` | ChatGPT and configured local chat models |
+| `POST /embeddings` | Configured embedding models |
+| `POST /audio/transcriptions` | Configured transcription models |
+| `GET /models` | Authorized chat models |
+| `GET /models?type=all` | All authorized models |
+
+Codex requests receive the native model catalog. OpenCode and other OpenAI-compatible clients receive the OpenAI model list. Use `type=all` to discover service models. The filter controls discovery. An authorized client can call an embedding or transcription model directly by ID.
+
+MAG forwards native Codex Responses requests and adapts generic HTTP Responses requests for ChatGPT, including aggregating the provider's stream for non-streaming callers. The optional `responses_http_compat: true` still forces HTTP adaptation for a ChatGPT-only group and disables WebSocket upgrades there. Chat Completions requests for ChatGPT are translated to Responses. The adapter supports one choice, text, user image URLs, function tools and tool results, streaming, usage and output-token limits. Supported fields depend on the upstream. Clients send conversation history with each Chat Completions request.
+
 
 ## Self-hosted inference
 
-Use [the ChatGPT configuration](config.example.yaml), [the local-only example](examples/local.yaml) or [the mixed example](examples/mixed.yaml) as a starting point. Set each upstream's `base_url` to its Responses API base, including any version prefix. Use the exact model ID the server accepts and record the capabilities and context limit verified for that model. A local-only group needs no ChatGPT sign-in. Start the upstream, validate the configuration, check availability with `mag status` and issue a key scoped to the group.
+Use [the ChatGPT configuration](config.example.yaml), [the local-only example](examples/local.yaml) or [the mixed example](examples/mixed.yaml) as a starting point. Set each upstream's `base_url` to its API base, including any version prefix. Use the exact model ID the server accepts and record the capabilities and context limit verified for that model. A local-only group needs no ChatGPT sign-in. Start the upstream, validate the configuration, check availability with `mag status` and issue a key scoped to the group.
 
 A mixed group requires a literal `models.only` list. IDs declared by a listed upstream route to that upstream. The remaining allowlisted IDs route to ChatGPT. Each local ID can have only one owning upstream within a group. Local requests do not create or change ChatGPT conversation bindings. The catalog combines configured local models and authorized ChatGPT model metadata. Local entries stay visible if an inference server is temporarily unavailable. `mag status --json` checks configured local IDs against each upstream's `/models` endpoint without adding discovered IDs to the group.
 
-Use HTTP streaming for groups with self-hosted upstreams. These groups use native Responses forwarding. Check full-history tool continuation and compaction with your Codex version and model before deploying. An upstream can lack `/responses/compact`, `previous_response_id` or other optional operations. Choose capabilities that match the running server and model. Keep `responses_http_compat` on ChatGPT-only groups.
+Groups with local upstreams use HTTP. MAG forwards local requests to the configured native API and supplies that upstream's credential. Set each model's `type` to `chat`, `embedding` or `transcription`. Existing chat entries may omit `type`. A chat model can declare `operations: [responses, chat_completions]` and add `responses_compact` when the upstream supports it. An omitted `operations` list enables all operations for the model type, including compact for chat. Embedding and transcription models use `embeddings` and `transcriptions` respectively. The legacy `wire_api: responses` setting can be omitted. Verify optional operations and capabilities with the actual upstream. Transcription uses multipart form data and returns the upstream's response format, including plain text when requested.
 
 ### Secret inputs
 
@@ -138,9 +154,32 @@ supports_websockets = true
 
 For the `pool` group in the example, use `base_url = "http://127.0.0.1:8080/pool/v1"`. Other group names use the same `/<group>/v1` form. Supply the scoped key secret through `MAG_CLIENT_KEY` in the Codex environment. Start MAG before Codex.
 
-Multi-subscription HTTP inference requires a `thread-id` or `session-id` header. On a native WebSocket upgrade without either header, MAG can read the first text `response.create` frame and select using its `client_metadata.thread_id` or `client_metadata.session_id`. The first frame has a five-second read deadline and a 64 MiB limit. Subscription selection after that frame has a separate five-second deadline. A failed deferred selection closes the WebSocket. MAG assigns new conversations round-robin among available subscriptions and persists their bindings by group. When a request pairs a new identifier with an existing thread or standalone session binding, the new identifier can inherit that binding. Distinct threads sharing a session remain independently bound. A session-only request associated with multiple threads returns HTTP 409 because its binding is ambiguous. Pairing independently bound identifiers that disagree also returns 409.
+### Subscription affinity and quota
 
-Bindings survive restart when the state directory is preserved. A bound subscription that is unavailable is not silently replaced. Removing it from the group or replacing its account can cause a conflict. Pre-release untyped affinity records cannot be safely reconciled with the current typed identifiers and also cause a conflict. The model catalog can be requested without an identifier. These guarantees depend on stable client identifiers and preserved state. Separate groups can share subscriptions.
+MAG assigns new conversations round-robin among eligible subscriptions. Conversation bindings are scoped to the group and owner, persist across restarts, and use `thread-id` or `session-id`. When a request pairs a new identifier with an existing thread or standalone session binding, the new identifier can inherit that binding. Distinct threads sharing a session remain independently bound. Ambiguous session-only requests or conflicting identifiers return HTTP 409.
+
+Requests without conversation identifiers are pinned to a subscription per API key and group. After the subscription rejects a request for quota, the next request can select an eligible replacement. Identified conversations retain their assigned subscription even when quota is exhausted. MAG returns the error on the current request and sends each request to at most one subscription.
+
+On a pooled Codex WebSocket upgrade without identity headers, MAG reads the first text `response.create` frame and uses `client_metadata.thread_id` or `client_metadata.session_id` when supplied. The first frame has a five-second read deadline and a 64 MiB limit, followed by a separate five-second selection deadline.
+
+The default quota policy reserves the last 10% of each window for existing assignments and rejects all GPT inference at 5% or less. MAG evaluates each applicable window independently and applies the strictest result. Local inference and discovery are independent of subscription quota. This example overrides the seven-day window.
+
+```yaml
+---
+
+groups:
+  work:
+    subscriptions: [main, work]
+    strategy: round-robin
+    quota:
+      defaults:
+        stop_new_sessions_percent: 10
+        reject_requests_percent: 5
+      windows:
+        7d:
+          stop_new_sessions_percent: 20
+          reject_requests_percent: 8
+```
 
 ### Remote model discovery
 
@@ -164,6 +203,31 @@ api_key_model_discovery = true
 ```
 
 Use a Codex Desktop or CLI build that supports remote catalog discovery. Remove any `model_catalog_json` override from the active configuration. Open a new conversation with the MAG provider and inspect the picker or `/model`. Catalog edits become visible on a successful client refresh. If a model is missing, check that the client loaded the intended provider and that its key is scoped to the catalog URL's group. Restart the client and open a fresh conversation when checking a provider change.
+
+## Connect OpenCode
+
+In OpenCode v2, configure an OpenAI-compatible custom provider with the same group base URL and a scoped `MAG_CLIENT_KEY` environment variable.
+
+```json
+{
+  "model": "mag/gpt-6.3-astra",
+  "providers": {
+    "mag": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/default/v1",
+        "apiKey": "{env:MAG_CLIENT_KEY}"
+      },
+      "discovery": {"format": "openai"},
+      "models": {
+        "gpt-6.3-astra": {}
+      }
+    }
+  }
+}
+```
+
+An explicit model entry makes the default available at startup while the gateway catalog loads. Choose a default from your group's catalog. See [OpenCode gateway model discovery](https://opencode.ai/docs/providers/#gateway-model-discovery).
 
 ## Docker Compose
 
@@ -226,7 +290,7 @@ The offline STP transfer command was removed. Use v0.1.0 to complete or recover 
 
 ## Forwarding
 
-For ChatGPT-only groups, MAG forwards POST `/<group>/v1/responses`, GET `/<group>/v1/responses` WebSocket upgrades, POST `/<group>/v1/responses/compact` and GET `/<group>/v1/models` to the corresponding fixed ChatGPT Codex backend routes. It supplies subscription authorization and removes local credentials and proxy metadata. Generation requests are not replayed after an upstream failure. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
+For native Codex, MAG forwards Responses HTTP requests, Responses WebSocket upgrades, dedicated compaction and model discovery to the corresponding fixed ChatGPT routes. MAG replaces the client authorization with subscription authorization and removes proxy metadata. For local models, the group's model configuration selects the upstream and allowed operations before MAG contacts it. See [CONTRIBUTING.md](CONTRIBUTING.md) for synthetic verification and the limits of compatibility evidence.
 
 ## License
 
