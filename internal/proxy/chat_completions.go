@@ -68,9 +68,9 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 		}
 		switch role {
 		case "system", "developer", "user", "assistant":
-			var content string
 			if v := m["content"]; len(v) > 0 && string(v) != "null" {
-				if json.Unmarshal(v, &content) != nil {
+				content, ok := chatContent(v, role)
+				if !ok {
 					return false, false, http.StatusBadRequest
 				}
 				input = append(input, map[string]any{"role": role, "content": content})
@@ -98,8 +98,9 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 				}
 			}
 		case "tool":
-			var id, content string
-			if json.Unmarshal(m["tool_call_id"], &id) != nil || id == "" || json.Unmarshal(m["content"], &content) != nil {
+			var id string
+			content, ok := chatContent(m["content"], "tool")
+			if json.Unmarshal(m["tool_call_id"], &id) != nil || id == "" || !ok {
 				return false, false, http.StatusBadRequest
 			}
 			input = append(input, map[string]any{"type": "function_call_output", "call_id": id, "output": content})
@@ -115,20 +116,28 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 		out["reasoning"] = map[string]any{"effort": v}
 	}
 	if v := req["tools"]; len(v) > 0 && string(v) != "null" {
-		var tools []struct {
-			Type     string                     `json:"type"`
-			Function map[string]json.RawMessage `json:"function"`
-		}
+		var tools []map[string]json.RawMessage
 		if json.Unmarshal(v, &tools) != nil {
 			return false, false, http.StatusBadRequest
 		}
 		translated := []any{}
-		for _, t := range tools {
-			if t.Type != "function" || t.Function == nil || len(t.Function["name"]) == 0 {
+		for _, tool := range tools {
+			var typ string
+			var function map[string]json.RawMessage
+			if len(tool) != 2 || json.Unmarshal(tool["type"], &typ) != nil || typ != "function" || json.Unmarshal(tool["function"], &function) != nil || function == nil {
 				return false, false, http.StatusBadRequest
 			}
-			t.Function["type"] = json.RawMessage(`"function"`)
-			translated = append(translated, t.Function)
+			for k := range function {
+				if k != "name" && k != "description" && k != "parameters" && k != "strict" {
+					return false, false, http.StatusBadRequest
+				}
+			}
+			var name string
+			if json.Unmarshal(function["name"], &name) != nil || name == "" {
+				return false, false, http.StatusBadRequest
+			}
+			function["type"] = json.RawMessage(`"function"`)
+			translated = append(translated, function)
 		}
 		out["tools"] = translated
 	}
@@ -160,6 +169,76 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 	r.ContentLength = int64(len(body))
 	r.Header.Set("Content-Type", "application/json")
 	return stream, opts.IncludeUsage, 0
+}
+
+// chatContent translates typed text and user images without dropping unknown parts.
+func chatContent(raw json.RawMessage, role string) (any, bool) {
+	var text string
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false
+	}
+	if json.Unmarshal(raw, &text) == nil {
+		return text, true
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return nil, false
+	}
+	converted := make([]any, 0, len(parts))
+	var toolText strings.Builder
+	for _, p := range parts {
+		var typ string
+		if json.Unmarshal(p["type"], &typ) != nil {
+			return nil, false
+		}
+		switch typ {
+		case "text":
+			if len(p) != 2 || json.Unmarshal(p["text"], &text) != nil {
+				return nil, false
+			}
+			if role == "tool" {
+				toolText.WriteString(text)
+				continue
+			}
+			outputType := "input_text"
+			if role == "assistant" {
+				outputType = "output_text"
+			}
+			converted = append(converted, map[string]any{"type": outputType, "text": text})
+		case "image_url":
+			if role != "user" || len(p) != 2 {
+				return nil, false
+			}
+			var image map[string]json.RawMessage
+			if json.Unmarshal(p["image_url"], &image) != nil {
+				return nil, false
+			}
+			var url string
+			if json.Unmarshal(image["url"], &url) != nil || url == "" {
+				return nil, false
+			}
+			for k := range image {
+				if k != "url" && k != "detail" {
+					return nil, false
+				}
+			}
+			part := map[string]any{"type": "input_image", "image_url": url}
+			if rawDetail, exists := image["detail"]; exists {
+				var detail string
+				if json.Unmarshal(rawDetail, &detail) != nil || (detail != "auto" && detail != "low" && detail != "high") {
+					return nil, false
+				}
+				part["detail"] = detail
+			}
+			converted = append(converted, part)
+		default:
+			return nil, false
+		}
+	}
+	if role == "tool" {
+		return toolText.String(), true
+	}
+	return converted, true
 }
 
 func chatCompletionsResponse(resp *http.Response, stream, includeUsage bool, secrets []string) error {

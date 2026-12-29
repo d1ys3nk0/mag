@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,5 +66,68 @@ func TestChatToolOutputAndStream(t *testing.T) {
 				t.Fatalf("stream %v missing %s: %s", stream, want, b)
 			}
 		}
+	}
+}
+
+func TestChatTypedContentHistory(t *testing.T) {
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"system","content":[{"type":"text","text":"follow"}]},{"role":"user","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,abc","detail":"high"}}]},{"role":"assistant","content":[{"type":"text","text":"done"}]},{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}`))
+	_, _, status := normalizeChatCompletionsRequest(r)
+	if status != 0 {
+		t.Fatalf("status %d", status)
+	}
+	b, _ := io.ReadAll(r.Body)
+	for _, want := range []string{`"type":"input_image"`, `"image_url":"data:image/png;base64,abc"`, `"detail":"high"`, `"type":"input_text"`, `"type":"output_text"`, `"output":"onetwo"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("missing %s: %s", want, b)
+		}
+	}
+}
+
+func TestChatRejectsUnsupportedContent(t *testing.T) {
+	for _, content := range []string{`[{"type":"input_audio","input_audio":{}}]`, `[{"type":"text","text":"ok","extra":true}]`, `[{"type":"image_url","image_url":{"url":"x","detail":"invalid"}}]`} {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":`+content+`}]} `))
+		_, _, status := normalizeChatCompletionsRequest(r)
+		if status != http.StatusBadRequest {
+			t.Fatalf("content %s: got status %d", content, status)
+		}
+	}
+}
+
+func TestChatUpstreamFailurePreservesRetryAndRedacts(t *testing.T) {
+	resp := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{"12"}}, Body: io.NopCloser(strings.NewReader("secret"))}
+	if err := chatCompletionsResponse(resp, true, false, []string{"secret"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if resp.Header.Get("Retry-After") != "12" || strings.Contains(string(b), "secret") || !json.Valid(b) {
+		t.Fatalf("headers %v, body %s", resp.Header, b)
+	}
+}
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeTrackingBody) Close() error { b.closed = true; return nil }
+func TestChatStreamCloseClosesUpstream(t *testing.T) {
+	source := &closeTrackingBody{Reader: strings.NewReader("")}
+	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: source}
+	if err := chatCompletionsResponse(resp, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !source.closed {
+		t.Fatal("upstream body left open")
+	}
+}
+
+func TestChatRejectsUnsupportedToolFields(t *testing.T) {
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}},"extra":true}]}`))
+	_, _, status := normalizeChatCompletionsRequest(r)
+	if status != http.StatusBadRequest {
+		t.Fatalf("got status %d", status)
 	}
 }
