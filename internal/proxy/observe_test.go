@@ -242,3 +242,35 @@ func TestUnboundedPoliciesDoNotPersistRequestLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestCompatibilityRequestsAttributeSubscriptionUsage(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n")
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses", `{"model":"allowed","input":"hello"}`},
+		{"/v1/chat/completions", `{"model":"allowed","messages":[{"role":"user","content":"hello"}]}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			events := make(chan metrics.Event, 2)
+			h := proxy.NewObservedRouter(func(_, path string) (proxy.Route, int) {
+				return proxy.Route{Path: path, Target: target, ResponsesHTTPCompat: true, Models: allowedModel("allowed"), Select: func(context.Context, http.Header) (proxy.Source, int) { return attributedSource{source{target}}, 0 }}, 0
+			}, "", func(_ context.Context, e metrics.Event) { events <- e })
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			if len(events) != 1 {
+				t.Fatalf("got %d events", len(events))
+			}
+			e := <-events
+			if e.Group != "team" || e.Subscription != "primary" || e.Usage["input"] != 4 || e.Usage["output"] != 2 {
+				t.Fatalf("event: %+v", e)
+			}
+		})
+	}
+}
