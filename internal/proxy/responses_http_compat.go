@@ -16,7 +16,7 @@ import (
 
 var compatAllowed = map[string]bool{"model": true, "input": true, "instructions": true, "stream": true, "store": true, "include": true, "tools": true, "tool_choice": true, "reasoning": true, "previous_response_id": true, "truncation": true}
 
-func normalizeLiteLLM(r *http.Request) (bool, int) {
+func normalizeResponsesHTTPRequest(r *http.Request) (bool, int) {
 	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && enc != "identity" {
 		return false, http.StatusUnsupportedMediaType
 	}

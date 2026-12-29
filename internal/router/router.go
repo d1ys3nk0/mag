@@ -78,7 +78,7 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 		return proxy.Route{}, code
 	}
 	route := proxy.Route{
-		LiteLLMCompat:       g.LiteLLMCompat,
+		ResponsesHTTPCompat: g.UsesResponsesHTTPCompat(),
 		Path:                normalized,
 		Target:              target,
 		DeferredWebSocket:   len(g.Subscriptions) > 1,

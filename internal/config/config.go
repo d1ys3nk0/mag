@@ -41,11 +41,16 @@ type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }
 type Group struct {
-	LiteLLMCompat bool                `yaml:"litellm_compat" json:"litellm_compat,omitempty"`
-	Subscriptions []string            `yaml:"subscriptions" json:"subscriptions"`
-	Upstreams     []string            `yaml:"upstreams" json:"upstreams,omitempty"`
-	Strategy      string              `yaml:"strategy" json:"strategy"`
-	Models        *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
+	ResponsesHTTPCompat *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
+	LegacyLiteLLMCompat *bool               `yaml:"litellm_compat,omitempty" json:"-"`
+	Subscriptions       []string            `yaml:"subscriptions" json:"subscriptions"`
+	Upstreams           []string            `yaml:"upstreams" json:"upstreams,omitempty"`
+	Strategy            string              `yaml:"strategy" json:"strategy"`
+	Models              *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
+}
+
+func (g Group) UsesResponsesHTTPCompat() bool {
+	return g.ResponsesHTTPCompat != nil && *g.ResponsesHTTPCompat
 }
 
 var subscriptionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -183,6 +188,14 @@ func Load(path string) (*Config, error) {
 				return nil, fmt.Errorf("group %q: providers must match", name)
 			}
 			provider = sub.Provider
+		}
+		if group.LegacyLiteLLMCompat != nil {
+			if group.ResponsesHTTPCompat != nil {
+				return nil, fmt.Errorf("group %q: set only one of responses_http_compat and litellm_compat", name)
+			}
+			group.ResponsesHTTPCompat = group.LegacyLiteLLMCompat
+			group.LegacyLiteLLMCompat = nil
+			c.Groups[name] = group
 		}
 		if err := group.validateUpstreams(c.Upstreams); err != nil {
 			return nil, fmt.Errorf("group %q: %w", name, err)

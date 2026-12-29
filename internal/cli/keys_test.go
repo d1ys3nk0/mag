@@ -40,7 +40,7 @@ func TestKeysOfflineLifecycle(t *testing.T) {
 		}
 		return created.ID, created.Secret
 	}
-	service, serviceSecret := create("LiteLLM", "--service", "--legacy-group", "default", "--group", "default")
+	service, serviceSecret := create("Service client", "--service", "--legacy-group", "default", "--group", "default")
 	personal, personalSecret := create("Operator", "--group", "default", "--group", "personal")
 	listed, err := run("list")
 	if err != nil || !bytes.Contains(listed, []byte(service)) || !bytes.Contains(listed, []byte(personal)) ||

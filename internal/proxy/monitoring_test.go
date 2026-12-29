@@ -131,7 +131,7 @@ func TestMonitoringWebSocketWarmupAndModelChange(t *testing.T) {
 	}
 }
 
-func TestMonitoringPreservesLiteLLMChatAttributionBeforeNormalization(t *testing.T) {
+func TestMonitoringPreservesChatAttributionBeforeResponsesHTTPNormalization(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil || bytes.Contains(body, []byte("client_metadata")) {
@@ -144,11 +144,11 @@ func TestMonitoringPreservesLiteLLMChatAttributionBeforeNormalization(t *testing
 	target, _ := url.Parse(upstream.URL)
 	events := make(chan metrics.Event, 2)
 	handler := proxy.NewMonitoredRouter(func(_, _ string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true,
 			Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, func(_ context.Context, e metrics.Event) { events <- e })
 	result := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/litellm/v1/responses", strings.NewReader(
+	request := httptest.NewRequest(http.MethodPost, "/adapter/v1/responses", strings.NewReader(
 		`{"model":"m","input":"hello","client_metadata":{"thread_id":"fixture","thread_title":"Adapter chat"}}`))
 	handler.ServeHTTP(result, request)
 	if result.Code != http.StatusOK || len(events) != 1 {

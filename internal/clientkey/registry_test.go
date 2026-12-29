@@ -22,7 +22,7 @@ func TestAuthorizationReadsPublishedState(t *testing.T) {
 	}
 	expect(reader, "mag_unused.unknown", "employees", "", false)
 
-	service, serviceSecret, err := writer.Create("LiteLLM", []string{"employees"})
+	service, serviceSecret, err := writer.Create("Service client", []string{"employees"})
 	if err != nil {
 		t.Fatal(err)
 	}

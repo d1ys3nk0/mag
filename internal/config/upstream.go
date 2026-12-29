@@ -121,8 +121,8 @@ func (g Group) validateUpstreams(upstreams map[string]Upstream) error {
 	if len(g.Upstreams) == 0 {
 		return nil
 	}
-	if g.LiteLLMCompat {
-		return errors.New("litellm_compat is supported only with ChatGPT subscriptions")
+	if g.UsesResponsesHTTPCompat() {
+		return errors.New("responses_http_compat is supported only with ChatGPT subscriptions")
 	}
 	if len(g.Subscriptions) > 0 {
 		if g.Models == nil || len(g.Models.Only) == 0 {

@@ -182,6 +182,51 @@ groups:
 	}
 }
 
+func TestResponsesHTTPCompatibilityConfiguration(t *testing.T) {
+	const document = "subscriptions:\n  main: {provider: chatgpt}\ngroups:\n  adapter:\n    subscriptions: [main]\n    strategy: round-robin\n"
+
+	for _, tc := range []struct {
+		name      string
+		settings  string
+		want      bool
+		wantError string
+	}{
+		{name: "default"},
+		{name: "canonical", settings: "    responses_http_compat: true\n", want: true},
+		{name: "legacy", settings: "    litellm_compat: true\n", want: true},
+		{name: "legacy disabled", settings: "    litellm_compat: false\n"},
+		{name: "both keys", settings: "    responses_http_compat: false\n    litellm_compat: true\n", wantError: "set only one of responses_http_compat and litellm_compat"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(document+tc.settings), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected configuration error containing %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(cfg.Groups["adapter"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if _, legacy := fields["litellm_compat"]; legacy || (string(fields["responses_http_compat"]) == "true") != tc.want {
+				t.Fatalf("unexpected compatibility settings in %s", encoded)
+			}
+		})
+	}
+}
+
 func TestLocalGroupWithTwoInferenceServers(t *testing.T) {
 	const document = `
 ---
@@ -219,8 +264,13 @@ groups:
 		},
 		{
 			name:      "compatibility mode unavailable",
+			yaml:      document + "    responses_http_compat: true\n",
+			wantError: "responses_http_compat",
+		},
+		{
+			name:      "legacy compatibility mode unavailable",
 			yaml:      document + "    litellm_compat: true\n",
-			wantError: "litellm_compat",
+			wantError: "responses_http_compat",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

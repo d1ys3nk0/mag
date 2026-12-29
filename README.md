@@ -51,7 +51,9 @@ groups:
 
 `models` must contain exactly one of `only` and `deny`. The two rules are mutually exclusive. Omitting `models` allows all models. Literals match the entire model name exactly. Regex entries use Go RE2 syntax and also match the entire name, so `o[0-9]+` matches `o12` and does not match `prefix-o12`. Empty entries, duplicates, invalid expressions and expressions that match an empty string are rejected, with universal patterns such as `.*` permitted. Model restrictions filter model discovery and inspect inference requests, rejecting a disallowed model. Malformed or unsupported restricted catalogs fail closed. Restricted WebSocket sessions close with code 1008 for invalid, unsupported or disallowed messages, and oversized messages close with code 1009.
 
-For LiteLLM Responses clients, set `litellm_compat: true` on a dedicated group. MAG normalizes supported adapter inputs, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client request. This mode applies only to HTTP Responses and rejects WebSocket upgrades; other groups retain direct forwarding. Validate the integration and cancellation behavior before retiring an existing adapter.
+For HTTP clients that use the OpenAI Responses API with a ChatGPT backend, set `responses_http_compat: true` on a dedicated group to enable request and response adaptation. MAG selects the mode by URL group. It normalizes supported `POST /v1/responses` requests, requests a stream upstream and returns either incremental events or an aggregated JSON response according to the client's `stream` setting. The mode rejects WebSocket upgrades. Use direct forwarding for native Codex groups. Validate the integration and cancellation behavior before retiring an existing adapter.
+
+Existing configurations can still use `litellm_compat` as an alias. To adopt the new name, replace the setting in place and keep the existing group name and scoped keys. Specify only one setting per group.
 
 ## Self-hosted inference
 
@@ -59,7 +61,7 @@ Use [the ChatGPT configuration](config.example.yaml), [the local-only example](e
 
 A mixed group requires a literal `models.only` list. IDs declared by a listed upstream route to that upstream. The remaining allowlisted IDs route to ChatGPT. Each local ID can have only one owning upstream within a group. Local requests do not create or change ChatGPT conversation bindings. The catalog combines configured local models and authorized ChatGPT model metadata. Local entries stay visible if an inference server is temporarily unavailable. `mag status --json` checks configured local IDs against each upstream's `/models` endpoint without adding discovered IDs to the group.
 
-Use HTTP streaming for groups with self-hosted upstreams. These groups use native Responses forwarding. Check full-history tool continuation and compaction with your Codex version and model before deploying. An upstream can lack `/responses/compact`, `previous_response_id` or other optional operations. Choose capabilities that match the running server and model. Keep `litellm_compat` on ChatGPT-only groups.
+Use HTTP streaming for groups with self-hosted upstreams. These groups use native Responses forwarding. Check full-history tool continuation and compaction with your Codex version and model before deploying. An upstream can lack `/responses/compact`, `previous_response_id` or other optional operations. Choose capabilities that match the running server and model. Keep `responses_http_compat` on ChatGPT-only groups.
 
 ### Secret inputs
 
@@ -100,10 +102,10 @@ Keep the state directory writable and persistent so rotated credentials survive 
 
 ## Manage client keys
 
-Use the same MAG release for the CLI and the server, with the same `MAG_HOME` and OS user. Stop MAG before replacing the server and CLI together during an upgrade. Create keys with the server running or stopped, even before signing in to ChatGPT. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
+Use the same MAG release for the CLI and the server, with the same `MAG_HOME` and OS user. Stop MAG before replacing the server and CLI together during an upgrade. Create keys with the server running or stopped, even before signing in to ChatGPT. In this example, `adapter` is a configured group for an HTTP Responses gateway. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
 
 ```sh
-mag --config ./config.yaml keys create --name "LiteLLM service" --service --group litellm
+mag --config ./config.yaml keys create --name "Responses gateway" --service --group adapter
 mag --config ./config.yaml keys create --name "Operator" --group default
 mag keys list
 mag keys rotate ID
@@ -116,7 +118,7 @@ Conversation bindings use the URL group, authenticated owner ID and thread or se
 
 When MAG is running, revocation succeeds only after the server saves the denial and closes active requests and WebSockets for that key. This includes WebSockets waiting for another turn. If the CLI cannot confirm completion, retry with the same ID. If the service remains unavailable, stop MAG completely and retry offline before restarting it. Keys created while MAG is running work immediately, including after revoking the last key.
 
-Revoking a MAG service key disconnects all traffic using that key. Revoke an individual employee's LiteLLM Virtual Key in LiteLLM.
+Revoking a MAG service key disconnects all traffic using that key. Revoke an individual employee's credential through the service that issued it.
 
 The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials.
 
@@ -211,7 +213,7 @@ for configuration, access controls and dashboard imports.
 
 ## Client authentication and storage
 
-Every client request requires a scoped MAG key for its URL group. To upgrade an existing MAG configuration, remove the `server.auth` block and the old shared token from the service environment. Keep the existing state directory, subscription definitions and group names. Issue a new key with `mag keys create`, configure the client to use that key and change bare `/v1` URLs to `/default/v1`. Existing ChatGPT sign-ins continue to work. A separate LiteLLM service key should be scoped to its own configured group.
+Every client request requires a scoped MAG key for its URL group. To upgrade an existing MAG configuration, remove the `server.auth` block and the old shared token from the service environment. Keep the existing state directory, subscription definitions and group names. Issue a new key with `mag keys create`, configure the client to use that key and change bare `/v1` URLs to `/default/v1`. Existing ChatGPT sign-ins continue to work. Scope a service key to its dedicated group.
 
 The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
 

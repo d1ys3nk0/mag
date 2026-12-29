@@ -22,7 +22,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/proxy"
 )
 
-func TestLiteLLMCompatibilityNormalizesAndAggregates(t *testing.T) {
+func TestResponsesHTTPCompatibilityNormalizesAndAggregates(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -44,7 +44,7 @@ func TestLiteLLMCompatibilityNormalizesAndAggregates(t *testing.T) {
 	target, _ := url.Parse(upstream.URL)
 	events := make(chan metrics.Event, 1)
 	server := httptest.NewServer(proxy.NewObservedRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Models: allowedModel("m"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Models: allowedModel("m"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, "", func(_ context.Context, e metrics.Event) { events <- e }))
 	defer server.Close()
 	resp, err := http.Post(server.URL, "application/json", strings.NewReader(`{"model":"m","input":"hello","service_tier":"fast","reasoning":{"effort":"high"},"tools":[{"type":"function","name":"lookup"}]}`))
@@ -66,7 +66,7 @@ func TestLiteLLMCompatibilityNormalizesAndAggregates(t *testing.T) {
 	}
 }
 
-func TestLiteLLMCompatibilityStreamsAndSanitizes(t *testing.T) {
+func TestResponsesHTTPCompatibilityStreamsAndSanitizes(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"private-secret\"}}}\n\n")
@@ -74,7 +74,7 @@ func TestLiteLLMCompatibilityStreamsAndSanitizes(t *testing.T) {
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	for _, tc := range []struct {
@@ -94,7 +94,7 @@ func TestLiteLLMCompatibilityStreamsAndSanitizes(t *testing.T) {
 	}
 }
 
-func TestLiteLLMCompatibilityRedactsHTTPErrorAndRetainsRetry(t *testing.T) {
+func TestResponsesHTTPCompatibilityRedactsHTTPErrorAndRetainsRetry(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "12")
 		http.Error(w, "private-secret", http.StatusTooManyRequests)
@@ -102,7 +102,7 @@ func TestLiteLLMCompatibilityRedactsHTTPErrorAndRetainsRetry(t *testing.T) {
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	resp, err := http.Post(server.URL, "application/json", strings.NewReader(`{"model":"m"}`))
@@ -116,7 +116,7 @@ func TestLiteLLMCompatibilityRedactsHTTPErrorAndRetainsRetry(t *testing.T) {
 	}
 }
 
-func TestLiteLLMStreamDeliversBeforeUpstreamCompletes(t *testing.T) {
+func TestResponsesHTTPCompatStreamDeliversBeforeUpstreamCompletes(t *testing.T) {
 	release := make(chan struct{})
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -128,7 +128,7 @@ func TestLiteLLMStreamDeliversBeforeUpstreamCompletes(t *testing.T) {
 	defer func() { close(release); upstream.Close() }()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -145,7 +145,7 @@ func TestLiteLLMStreamDeliversBeforeUpstreamCompletes(t *testing.T) {
 	}
 }
 
-func TestLiteLLMCompressedRequest(t *testing.T) {
+func TestResponsesHTTPCompatCompressedRequest(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if r.Header.Get("Content-Encoding") != "" || json.NewDecoder(r.Body).Decode(&body) != nil || body["stream"] != true {
@@ -157,7 +157,7 @@ func TestLiteLLMCompressedRequest(t *testing.T) {
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Models: allowedModel("m"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Models: allowedModel("m"), Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	for _, encoding := range []string{"gzip", "zstd"} {
@@ -185,7 +185,7 @@ func TestLiteLLMCompressedRequest(t *testing.T) {
 	}
 }
 
-func TestLiteLLMInvalidStreamReturnsJSON(t *testing.T) {
+func TestResponsesHTTPCompatInvalidStreamReturnsJSON(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, "data: {}\n\n")
@@ -193,7 +193,7 @@ func TestLiteLLMInvalidStreamReturnsJSON(t *testing.T) {
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	resp, err := http.Post(server.URL, "application/json", strings.NewReader(`{"model":"m"}`))
@@ -207,10 +207,10 @@ func TestLiteLLMInvalidStreamReturnsJSON(t *testing.T) {
 	}
 }
 
-func TestLiteLLMRejectsWebSocketBeforeSelection(t *testing.T) {
+func TestResponsesHTTPCompatRejectsWebSocketBeforeSelection(t *testing.T) {
 	selected := false
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: &url.URL{Scheme: "http", Host: "localhost"}, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { selected = true; return nil, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: &url.URL{Scheme: "http", Host: "localhost"}, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { selected = true; return nil, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	req, _ := http.NewRequest("GET", server.URL, nil)
@@ -226,7 +226,7 @@ func TestLiteLLMRejectsWebSocketBeforeSelection(t *testing.T) {
 	}
 }
 
-func TestLiteLLMHeaderlessStreamPrelude(t *testing.T) {
+func TestResponsesHTTPCompatHeaderlessStreamPrelude(t *testing.T) {
 	for _, tc := range []struct {
 		name, mime, prefix string
 		want               int
@@ -255,7 +255,7 @@ func TestLiteLLMHeaderlessStreamPrelude(t *testing.T) {
 			defer upstream.Close()
 			target, _ := url.Parse(upstream.URL)
 			front := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-				return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+				return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true,
 					Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 			}, ""))
 			defer front.Close()
@@ -271,7 +271,7 @@ func TestLiteLLMHeaderlessStreamPrelude(t *testing.T) {
 	}
 }
 
-func TestLiteLLMHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
+func TestResponsesHTTPCompatHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header()["Content-Type"] = nil
@@ -282,7 +282,7 @@ func TestLiteLLMHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
 	defer func() { close(release); upstream.Close() }()
 	target, _ := url.Parse(upstream.URL)
 	server := httptest.NewServer(proxy.NewRouter(func(string, string) (proxy.Route, int) {
-		return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
+		return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true, Select: func(context.Context, http.Header) (proxy.Source, int) { return source{target}, 0 }}, 0
 	}, ""))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -305,7 +305,7 @@ func TestLiteLLMHeaderlessPreludeStreamsBeforeCompletion(t *testing.T) {
 	}
 }
 
-func TestLiteLLMAggregationRejectsOversizedUpstream(t *testing.T) {
+func TestResponsesHTTPCompatAggregationRejectsOversizedUpstream(t *testing.T) {
 	tests := []struct {
 		name  string
 		write func(io.Writer) error
@@ -369,7 +369,7 @@ func TestLiteLLMAggregationRejectsOversizedUpstream(t *testing.T) {
 				t.Fatal(err)
 			}
 			handler := proxy.NewRouter(func(string, string) (proxy.Route, int) {
-				return proxy.Route{Path: "/v1/responses", Target: target, LiteLLMCompat: true,
+				return proxy.Route{Path: "/v1/responses", Target: target, ResponsesHTTPCompat: true,
 					Select: func(context.Context, http.Header) (proxy.Source, int) {
 						return source{target}, 0
 					},

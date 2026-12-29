@@ -152,12 +152,12 @@ func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, serviceSecret, err := keys.CreateService("LiteLLM", []string{"litellm"}, "default")
+	_, serviceSecret, err := keys.CreateService("Service client", []string{"adapter"}, "default")
 	if err != nil {
 		t.Fatal(err)
 	}
 	group := config.Group{Subscriptions: []string{"a", "b"}}
-	cfg := &config.Config{Groups: map[string]config.Group{"default": group, "other": {Subscriptions: []string{"b"}}, "litellm": group}}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": group, "other": {Subscriptions: []string{"b"}}, "adapter": group}}
 	reg := &subscription.Registry{Root: root, Subscriptions: map[string]*subscription.Subscription{"a": {Client: &fake{"a"}}, "b": {Client: &fake{"b"}}}}
 	if _, err := affinity.New(root).Reconcile("default", "shared", "shared", func(*affinity.Binding) (affinity.Binding, error) {
 		return affinity.Binding{Subscription: "b", Account: "b"}, nil
@@ -200,9 +200,9 @@ func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T)
 	}
 	check("default", firstSecret, true, 200, "a")
 	check("default", secondSecret, true, 200, "b")
-	check("litellm", serviceSecret, true, 200, "b")
+	check("adapter", serviceSecret, true, 200, "b")
 	check("default", serviceSecret, true, 401, "")
-	check("litellm", firstSecret, true, 401, "")
+	check("adapter", firstSecret, true, 401, "")
 	check("other", firstSecret, true, 200, "b")
 	_, replacement, err := keys.Replace(first.ID)
 	if err != nil {

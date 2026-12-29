@@ -214,7 +214,7 @@ func TestUnboundedPoliciesDoNotPersistRequestLabels(t *testing.T) {
 		}
 		var event metrics.Event
 		h := proxy.NewObservedRouter(func(_, path string) (proxy.Route, int) {
-			return proxy.Route{Path: path, Models: models, LiteLLMCompat: rule == "", Select: func(context.Context, http.Header) (proxy.Source, int) { return nil, 503 }}, 0
+			return proxy.Route{Path: path, Models: models, ResponsesHTTPCompat: rule == "", Select: func(context.Context, http.Header) (proxy.Source, int) { return nil, 503 }}, 0
 		}, "", func(_ context.Context, e metrics.Event) { event = e })
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"free-label","input":"test"}`)))

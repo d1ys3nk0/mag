@@ -48,7 +48,7 @@ type Route struct {
 
 	// BindWebSocketFrames preserves upstream negotiation before binding a fixed subscription.
 	BindWebSocketFrames bool
-	LiteLLMCompat       bool
+	ResponsesHTTPCompat bool
 	Path                string
 	Target              *url.URL
 	Models              interface{ Allows(string) bool }
@@ -106,8 +106,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
 	}
-	if route.LiteLLMCompat && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		http.Error(w, "mag: LiteLLM compatibility is HTTP-only", http.StatusBadRequest)
+	if route.ResponsesHTTPCompat && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "mag: Responses API compatibility mode is HTTP-only", http.StatusBadRequest)
 		return
 	}
 	var observed *turn
@@ -119,7 +119,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !recorded {
 			if monitorForwarded {
 				metadata := session.parse(capture.payload())
-				if route.LiteLLMCompat || !metadata.warmup {
+				if route.ResponsesHTTPCompat || !metadata.warmup {
 					observed.session = &metadata.Session
 				}
 			}
@@ -144,7 +144,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var model string
-	compat := route.LiteLLMCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
+	compat := route.ResponsesHTTPCompat && r.Method == http.MethodPost && route.Path == "/v1/responses"
 	if (route.Models != nil || route.Local != nil || compat) && r.Method == http.MethodPost && (route.Path == "/v1/responses" || route.Path == "/v1/responses/compact") {
 		if status := inspectRequest(r, route.Models, &model, compat || route.Local != nil); status != 0 {
 			http.Error(w, http.StatusText(status), status)
@@ -167,7 +167,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			capture = captureRequest(r)
 		}
 		var status int
-		compatStreamRequested, status = normalizeLiteLLM(r)
+		compatStreamRequested, status = normalizeResponsesHTTPRequest(r)
 		if status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
