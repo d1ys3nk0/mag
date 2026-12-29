@@ -150,3 +150,26 @@ func TestChatCompletionTokenLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestChatRedactsSecretsInOutputValues(t *testing.T) {
+	secret := `key"\secret`
+	event, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"id": "r", "model": "m", "created_at": 1, "status": "completed", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": "before " + secret + " after"}}}}}})
+	delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": "before " + secret + " after"})
+	for _, stream := range []bool{false, true} {
+		raw := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"created_at\":1}}\n\n" + "data: " + string(delta) + "\n\n" + "data: " + string(event) + "\n\n"
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(raw))}
+		if err := chatCompletionsResponse(resp, stream, false, []string{secret}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "[redacted]") {
+			t.Fatalf("stream %v missing redaction: %s", stream, b)
+		}
+		if strings.Contains(string(b), "secret") {
+			t.Fatalf("stream %v leaked secret: %s", stream, b)
+		}
+	}
+}

@@ -274,6 +274,7 @@ func chatCompletionsResponse(resp *http.Response, stream, includeUsage bool, sec
 	if json.Unmarshal(b, &response) != nil {
 		return errors.New("invalid response")
 	}
+	response = redactChatValue(response, secrets).(map[string]any)
 	result := chatResult(response)
 	body, err := json.Marshal(result)
 	if err != nil {
@@ -284,6 +285,34 @@ func chatCompletionsResponse(resp *http.Response, stream, includeUsage bool, sec
 	resp.Header.Set("Content-Type", "application/json")
 	return nil
 }
+func redactChatString(value string, secrets []string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			value = strings.ReplaceAll(value, secret, "[redacted]")
+		}
+	}
+	return value
+}
+
+func redactChatValue(value any, secrets []string) any {
+	switch v := value.(type) {
+	case string:
+		return redactChatString(v, secrets)
+	case []any:
+		for i := range v {
+			v[i] = redactChatValue(v[i], secrets)
+		}
+		return v
+	case map[string]any:
+		for k, item := range v {
+			v[k] = redactChatValue(item, secrets)
+		}
+		return v
+	default:
+		return value
+	}
+}
+
 func chatUsage(v any) any {
 	u, ok := v.(map[string]any)
 	if !ok {
@@ -401,6 +430,13 @@ func (s *chatStream) Read(p []byte) (int, error) {
 		if json.Unmarshal([]byte(strings.Join(parts, "\n")), &e) != nil {
 			continue
 		}
+		e.Delta = redactChatString(e.Delta, s.secrets)
+		if e.Item != nil {
+			e.Item = redactChatValue(e.Item, s.secrets).(map[string]any)
+		}
+		if e.Response != nil {
+			e.Response = redactChatValue(e.Response, s.secrets).(map[string]any)
+		}
 		switch e.Type {
 		case "response.created":
 			s.id, _ = e.Response["id"].(string)
@@ -438,11 +474,6 @@ func (s *chatStream) Read(p []byte) (int, error) {
 		case "error", "response.failed":
 			s.pending = []byte("data: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"adapter_error\"}}\n\n")
 			s.done = true
-		}
-		for _, secret := range s.secrets {
-			if secret != "" {
-				s.pending = bytes.ReplaceAll(s.pending, []byte(secret), []byte("[redacted]"))
-			}
 		}
 	}
 	if len(s.pending) == 0 {
