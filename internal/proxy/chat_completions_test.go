@@ -131,3 +131,22 @@ func TestChatRejectsUnsupportedToolFields(t *testing.T) {
 		t.Fatalf("got status %d", status)
 	}
 }
+
+func TestChatCompletionTokenLimit(t *testing.T) {
+	for _, tc := range []struct {
+		value  string
+		status int
+	}{{`128`, 0}, {`0`, 400}, {`-1`, 400}, {`1.5`, 400}, {`"128"`, 400}} {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":`+tc.value+`}`))
+		_, _, status := normalizeChatCompletionsRequest(r)
+		if status != tc.status {
+			t.Fatalf("%s: status %d", tc.value, status)
+		}
+		if status == 0 {
+			b, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(b), `"max_output_tokens":128`) {
+				t.Fatalf("got %s", b)
+			}
+		}
+	}
+}

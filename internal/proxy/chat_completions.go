@@ -25,7 +25,7 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 	if json.Unmarshal(raw, &req) != nil || req == nil {
 		return false, false, http.StatusBadRequest
 	}
-	allowed := map[string]bool{"model": true, "messages": true, "stream": true, "stream_options": true, "tools": true, "tool_choice": true, "reasoning_effort": true, "service_tier": true, "n": true}
+	allowed := map[string]bool{"model": true, "messages": true, "stream": true, "stream_options": true, "tools": true, "tool_choice": true, "reasoning_effort": true, "service_tier": true, "n": true, "max_completion_tokens": true}
 	for k, v := range req {
 		if !allowed[k] && string(v) != "null" {
 			return false, false, http.StatusBadRequest
@@ -109,6 +109,13 @@ func normalizeChatCompletionsRequest(r *http.Request) (bool, bool, int) {
 		}
 	}
 	out := map[string]any{"model": model, "input": input, "stream": stream}
+	if v := req["max_completion_tokens"]; len(v) > 0 && string(v) != "null" {
+		var limit int
+		if json.Unmarshal(v, &limit) != nil || limit <= 0 {
+			return false, false, http.StatusBadRequest
+		}
+		out["max_output_tokens"] = limit
+	}
 	if v := req["service_tier"]; len(v) > 0 {
 		out["service_tier"] = v
 	}
