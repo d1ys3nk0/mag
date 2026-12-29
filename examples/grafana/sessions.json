@@ -227,7 +227,7 @@
                 "value": [
                   {
                     "title": "Inspect session",
-                    "url": "?${__url_time_range}&var-session=${__value.raw}&var-key=${key:percentencode}&var-model=${model:percentencode}&var-group=${group:percentencode}",
+                    "url": "d/mag-sessions?${__url_time_range}&var-session=${__value.raw}&var-key=${key:percentencode}&var-model=${model:percentencode}&var-group=${group:percentencode}",
                     "targetBlank": false
                   }
                 ]
