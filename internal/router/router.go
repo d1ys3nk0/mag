@@ -26,10 +26,12 @@ type Router struct {
 	quota              map[string]quotaObservation
 	credentialMu       sync.RWMutex
 	credentialsStopped bool
+	rejectionCounts    map[rejectionKey]uint64
+	reassignmentCounts map[reassignmentKey]uint64
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
-	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}}
+	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}, rejectionCounts: map[rejectionKey]uint64{}, reassignmentCounts: map[reassignmentKey]uint64{}}
 }
 
 // Revoke permanently excludes a subscription until the server restarts.
@@ -128,15 +130,23 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			return s, code
 		}
 		var rejectedBinding *affinity.Binding
+		var previous *affinity.Binding
 		var selected proxy.Source
 		status := 0
 		_, generation, err := r.bindings.ReconcileKeyState(ctx, group, key.ID, func(existing *affinity.Binding, pending bool) (affinity.Binding, error) {
+			if existing != nil {
+				b := *existing
+				previous = &b
+			}
 			if existing != nil && !pending {
 				if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != existing.Account) {
 					status = http.StatusBadRequest
 					return affinity.Binding{}, errors.New("conflicting account")
 				}
-				selected, status = r.bound(ctx, g, *existing)
+				selected, status = r.bound(ctx, group, g, *existing)
+				if status == http.StatusTooManyRequests {
+					r.rejectionCounts[rejectionKey{group, existing.Subscription, "policy"}]++
+				}
 				if status == http.StatusTooManyRequests {
 					b := *existing
 					rejectedBinding = &b
@@ -173,6 +183,9 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			}
 			return nil, http.StatusServiceUnavailable
 		}
+		if previous != nil && previous.Subscription != selected.(*source).name {
+			r.reassignmentCounts[reassignmentKey{group, previous.Subscription, selected.(*source).name}]++
+		}
 		selected.(*source).generation = generation
 		return selected, 0
 	}
@@ -184,7 +197,10 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 				status = http.StatusBadRequest
 				return affinity.Binding{}, errors.New("conflicting account")
 			}
-			selected, status = r.bound(ctx, g, *existing)
+			selected, status = r.bound(ctx, group, g, *existing)
+			if status == http.StatusTooManyRequests {
+				r.rejectionCounts[rejectionKey{group, existing.Subscription, "policy"}]++
+			}
 			if status != 0 {
 				return affinity.Binding{}, errors.New("bound subscription unavailable")
 			}
@@ -260,6 +276,7 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 		}
 		if path != "/v1/models" && r.quotaLevel(ctx, name, s.Client, g) >= 1 {
 			quotaBlocked = true
+			r.rejectionCounts[rejectionKey{group, name, "policy"}]++
 			continue
 		}
 		headers, _, err := r.authorize(ctx, s.Client)
@@ -280,7 +297,7 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 		if path != "/v1/models" {
 			r.next.Selected(group, index, len(g.Subscriptions))
 		}
-		return &source{Client: s.Client, router: r, name: name, group: g}, affinity.Binding{Subscription: name, Account: account}, 0
+		return &source{Client: s.Client, router: r, name: name, group: g, groupName: group}, affinity.Binding{Subscription: name, Account: account}, 0
 	}
 	if quotaBlocked {
 		return nil, affinity.Binding{}, http.StatusTooManyRequests
@@ -288,7 +305,7 @@ func (r *Router) pick(ctx context.Context, group string, g config.Group, path st
 	return nil, affinity.Binding{}, http.StatusServiceUnavailable
 }
 
-func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) (proxy.Source, int) {
+func (r *Router) bound(ctx context.Context, group string, g config.Group, b affinity.Binding) (proxy.Source, int) {
 	present := false
 	for _, name := range g.Subscriptions {
 		if name == b.Subscription {
@@ -319,7 +336,7 @@ func (r *Router) bound(ctx context.Context, g config.Group, b affinity.Binding) 
 	if h.Get("Chatgpt-Account-Id") != b.Account {
 		return nil, http.StatusConflict
 	}
-	return &source{Client: s.Client, router: r, name: b.Subscription, group: g}, 0
+	return &source{Client: s.Client, router: r, name: b.Subscription, group: g, groupName: group}, 0
 }
 func (r *Router) available(ctx context.Context, name string, c provider.Client) bool {
 	until, unhealthy := r.health[name]
@@ -352,15 +369,20 @@ func (r *Router) markFailure(name string, err error) {
 	r.health[name] = time.Now().Add(5 * time.Second)
 }
 
+func (s *source) SubscriptionName() string { return s.name }
+func (s *source) GroupName() string        { return s.groupName }
+
 type source struct {
 	provider.Client
-	router     *Router
-	name       string
-	key        string
-	keyGroup   string
-	binding    affinity.Binding
-	generation uint64
-	group      config.Group
+	router           *Router
+	name             string
+	key              string
+	keyGroup         string
+	binding          affinity.Binding
+	generation       uint64
+	group            config.Group
+	groupName        string
+	providerReported bool
 }
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
@@ -486,6 +508,10 @@ func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Cl
 func (s *source) QuotaRejected(reset time.Time) {
 	s.router.mu.Lock()
 	defer s.router.mu.Unlock()
+	if !s.providerReported {
+		s.router.rejectionCounts[rejectionKey{s.groupName, s.name, "provider"}]++
+		s.providerReported = true
+	}
 	observation := s.router.quota[s.name]
 	observation.exhaustedUnknown = !reset.After(time.Now())
 	if observation.exhaustedUnknown {
@@ -516,6 +542,12 @@ func (s *source) AllowTurn(ctx context.Context) bool {
 	}
 	defer s.router.mu.Unlock()
 	allowed := s.router.quotaLevel(ctx, s.name, s.Client, s.group) < 2
+	if allowed {
+		s.providerReported = false
+	}
+	if !allowed {
+		s.router.rejectionCounts[rejectionKey{s.groupName, s.name, "policy"}]++
+	}
 	if !allowed && s.key != "" {
 		_ = s.router.bindings.RejectKey(ctx, s.keyGroup, s.key, s.binding, s.generation)
 	}
