@@ -1,0 +1,189 @@
+# MAG Prometheus metrics
+
+MAG serves `GET /metrics` on a dedicated HTTP listener. Prometheus scrapes
+this endpoint, and Grafana queries Prometheus.
+
+## Configure MAG and Prometheus
+
+Add this configuration to MAG and restart it. Mount the token file so the MAG
+process can read it. Use a token of at least 24 characters without whitespace.
+
+```yaml
+---
+
+metrics:
+  listen: "0.0.0.0:9090"
+  bearer_token_file: /run/secrets/mag-metrics-token
+```
+
+You can use `bearer_token_env: MAG_METRICS_TOKEN` instead of a file. Restart MAG
+after rotating the token. Keep the listener off public ingress. Use TLS
+termination or a protected tunnel if the scrape crosses an untrusted network.
+An explicit loopback address such as `127.0.0.1:9090` allows tokenless scraping
+from the same host and network namespace. Omitting `metrics` disables the
+listener and recurring subscription collection.
+
+Add a job under `scrape_configs` in Prometheus. Replace `mag:9090` with the
+private address reachable from the Prometheus server. Mount the same token into
+the Prometheus process at the configured path. For a tokenless loopback
+listener, use the loopback target and omit `authorization`. For a TLS
+terminator, use its address and set `scheme: https`.
+[Prometheus scrape configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config)
+
+```yaml
+---
+
+scrape_configs:
+  - job_name: mag
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/mag-metrics-token
+    static_configs:
+      - targets: ["mag:9090"]
+```
+
+Reload Prometheus, find the MAG target on its Targets page, and query
+`up{job="mag"}`. A value of 1 confirms a successful scrape. Query
+`mag_usage_persistence_errors_total{job="mag"}` to confirm that MAG's own
+metrics are present, even before any inference traffic.
+[Prometheus target health](https://prometheus.io/docs/concepts/jobs_instances/)
+
+### Unix socket
+
+For a private Unix socket, precreate a directory owned by the MAG user with
+mode `0700`. Use an absolute path and a bearer token source.
+
+```yaml
+---
+
+metrics:
+  listen: "unix:///run/mag-metrics/mag.sock"
+  bearer_token_file: /run/secrets/mag-metrics-token
+```
+
+MAG creates the socket with mode `0600`. To scrape it with Prometheus, use a
+private HTTP proxy such as `systemd-socket-proxyd` running as the same user.
+Use the proxy address as the scrape target and supply the bearer token. MAG
+locks the socket path while running, refuses active sockets and non-socket
+files, and removes stale sockets after a refused connection.
+
+## Inference
+
+These metrics cover ChatGPT and self-hosted inference. Each `mag_key_*`
+family in this table has a matching `mag_owner_*` family with the same suffix.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `mag_key_requests_total` | Counter | Forwarded HTTP Responses and compact requests, and WebSocket `response.create` turns. |
+| `mag_key_websocket_connections_total` | Counter | WebSocket connection attempts. A successful upgrade can carry zero or more turns. |
+| `mag_key_request_duration_seconds` | Histogram | Observed request duration in seconds. |
+| `mag_key_time_to_first_token_seconds` | Histogram | Time to the first nonempty text, refusal, reasoning or tool-argument delta from upstream. JSON responses and streams with no observed token contribute no observation. |
+| `mag_key_tokens_total` | Counter | Provider-reported tokens by `token_kind`. |
+| `mag_key_usage_missing_total` | Counter | Turns without reported usage, including interrupted streams. |
+
+All rows carry `owner_id`, `identity` (`direct`, `service` or `legacy`) and
+`outcome` (`success`, `error` or `canceled`). The key families also carry
+`key_id` and `key_alias`. Use non-secret display aliases. Owner families sum
+keys with a stable owner ID, including retired keys. Choose one family when
+calculating a total. Service-key metrics cover traffic at the MAG boundary.
+The service that issues individual credentials tracks their usage.
+
+All rows except WebSocket connections also carry `transport` (`http` or
+`websocket`) and `model`. MAG uses configured upstream IDs and literal
+allowlist entries as request model labels, with provider-reported models when
+available and `_unknown` when attribution is unavailable.
+
+The `token_kind` values are `input`, `cached_input`, `output` and `reasoning`.
+Cached input is part of input, and reasoning is part of output. Omitted usage
+fields produce no token sample. MAG observes JSON and events up to 1 MiB and
+forwards data independently of this observation limit. Histograms expose the
+classic `_bucket`, `_sum` and `_count` series.
+
+MAG keeps inference aggregates in `usage-totals.json` under `MAG_HOME`.
+Keep the same state across restarts and upgrades and back it up with MAG
+stopped. MAG commits completed observations to disk under a writer lock. An
+interrupted process can lose work that did not reach a terminal response or
+session teardown. `mag_usage_persistence_errors_total` counts failed writes
+in the current process.
+
+## Subscription usage
+
+MAG seeds observations during subscription startup validation and refreshes
+them every five minutes. Each configured ChatGPT subscription has one worker
+that uses its configured provider and proxy settings. Scrapes read cached
+results. A failed poll retains the last valid snapshot. All metrics in the
+table have a `subscription` label. Upstream usage fields are emitted when
+available. Account IDs, emails and credentials are excluded.
+
+| Metric | Type | Extra labels or meaning |
+| --- | --- | --- |
+| `chatgpt_subscription_info` | Gauge | `plan`. Value is 1 for the reported plan. |
+| `chatgpt_requests_allowed`, `chatgpt_limit_reached` | Gauge | `limit`. Boolean values are 0 or 1. |
+| `chatgpt_usage_ratio`, `chatgpt_limit_window_seconds`, `chatgpt_limit_reset_timestamp_seconds`, `chatgpt_limit_reset_after_seconds` | Gauge | `limit`, `window`. Usage is a ratio. Reset time is reported as Unix seconds or seconds remaining at collection. |
+| `chatgpt_limit_reached_info` | Gauge | `reason`. Value is 1 for the reported reason. |
+| `chatgpt_model_available`, `chatgpt_model_available_at_timestamp_seconds`, `chatgpt_model_credits_would_enable` | Gauge | `model`. Availability time is in Unix seconds. |
+| `chatgpt_credits_available`, `chatgpt_credits_unlimited`, `chatgpt_credits_overage_limit_reached`, `chatgpt_credits_balance` | Gauge | Reported credit status and balance. |
+| `chatgpt_credits_approx_messages` | Gauge | `kind` (`local` or `cloud`), `bound` (`min` or `max`). |
+| `chatgpt_reset_credits_available_count`, `chatgpt_reset_credits_applicable_available_count` | Gauge | Available and applicable reset credits. |
+| `chatgpt_spend_control_reached`, `chatgpt_spend_control_individual_limit` | Gauge | Reported spend controls. |
+| `chatgpt_usage_scrape_success` | Gauge | 1 after successful collection, 0 otherwise. |
+| `chatgpt_usage_scrape_duration_seconds` | Gauge | Duration of the last collection attempt. |
+| `chatgpt_usage_last_success_timestamp_seconds` | Gauge | Last successful collection time in Unix seconds. |
+| `chatgpt_usage_scrape_errors_total` | Counter | `reason`. Failed collection attempts in the current process. |
+
+The `limit` label identifies `main`, `code_review` or a provider-named
+additional limit. The `window` label is `primary` or `secondary`. Check
+collection success and time since last success before using cached usage in an
+alert. A successful Prometheus scrape can still contain stale subscription
+data.
+
+## Session monitoring
+
+These families require optional [session history](session-history.md).
+Aggregate metrics use the scrape token. Session detail uses the private
+admin API and its separate token.
+
+| Metric | Type | Labels and meaning |
+| --- | --- | --- |
+| `mag_key_sessions_total` | Counter | `key_id`, `key_alias`. Lifetime sessions observed per key. |
+| `mag_key_unattributed_requests_total` | Counter | `key_id`, `key_alias`, `model`. Forwarded generation without a usable chat ID, excluding warmups and compaction. |
+| `mag_key_unattributed_tokens_total` | Counter | Same labels plus `token_kind`. Provider-reported tokens for those requests. |
+| `mag_key_unattributed_usage_missing_total` | Counter | `key_id`, `key_alias`, `model`. Unattributed requests without reported usage. |
+| `mag_session_persistence_errors_total` | Counter | Write or pruning failures in the current process. |
+| `mag_session_scrape_success` | Gauge | 1 when the SQLite snapshot can be read, 0 on failure. Inference and subscription metrics remain available. |
+
+Unattributed requests and tokens are already part of the inference totals.
+Session retention removes detail while preserving the lifetime counters.
+
+## Query from Grafana
+
+Select your Prometheus data source in Grafana Explore. First query
+`up{job="mag"}`, then use the examples below. Choose a single `instance` or
+account for Prometheus replica labels when the same MAG state is scraped
+through multiple targets.
+[Grafana Prometheus data source](https://grafana.com/docs/grafana/latest/datasources/prometheus/)
+
+Forwarded requests per second by model and outcome:
+
+```promql
+sum by (model, outcome) (rate(mag_key_requests_total{job="mag"}[5m]))
+```
+
+Reported output tokens per second by key and model:
+
+```promql
+sum by (key_id, model) (rate(mag_key_tokens_total{job="mag", token_kind="output"}[5m]))
+```
+
+95th percentile time to first token by model, in seconds:
+
+```promql
+histogram_quantile(0.95, sum by (model, le) (rate(mag_key_time_to_first_token_seconds_bucket{job="mag"}[5m])))
+```
+
+Seconds since the last successful collection for each configured subscription:
+
+```promql
+time() - chatgpt_usage_last_success_timestamp_seconds{job="mag"}
+```
