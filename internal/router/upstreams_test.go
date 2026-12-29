@@ -99,6 +99,7 @@ groups:
 		r.Header.Set("Authorization", "Bearer client")
 		r.Header.Set("Cookie", "private")
 		r.Header.Set("thread-id", "same-thread")
+		r.Header.Set("Originator", "codex_cli_rs")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != want {

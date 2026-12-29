@@ -18,14 +18,14 @@ func (r *Router) upstreamRoute(group string, g config.Group, method, path string
 		if method != http.MethodGet {
 			return proxy.Route{}, http.StatusMethodNotAllowed
 		}
-	case "/v1/responses", "/v1/responses/compact":
+	case "/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/embeddings", "/v1/audio/transcriptions":
 		if method != http.MethodPost {
 			return proxy.Route{}, http.StatusMethodNotAllowed
 		}
 	default:
 		return proxy.Route{}, http.StatusNotFound
 	}
-	route := proxy.Route{Path: path, Models: g.Models, Local: make(map[string]proxy.Endpoint)}
+	route := proxy.Route{GroupAPI: true, Path: path, Models: g.Models, Local: make(map[string]proxy.Endpoint)}
 	for _, name := range g.Upstreams {
 		up := r.cfg.Upstreams[name]
 		base, err := url.Parse(up.BaseURL)

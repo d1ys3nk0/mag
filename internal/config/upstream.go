@@ -23,6 +23,8 @@ type Upstream struct {
 }
 
 type Model struct {
+	Type                   string   `yaml:"type" json:"type,omitempty"`
+	Operations             []string `yaml:"operations" json:"operations,omitempty"`
 	DisplayName            string   `yaml:"display_name" json:"display_name"`
 	ContextWindow          int      `yaml:"context_window" json:"context_window"`
 	ReasoningEfforts       []string `yaml:"reasoning_efforts" json:"reasoning_efforts,omitempty"`
@@ -35,8 +37,8 @@ func (u Upstream) validate() error {
 	if u.Provider != "openai-compatible" {
 		return errors.New("provider must be openai-compatible")
 	}
-	if u.WireAPI != "responses" {
-		return errors.New("wire_api must be responses")
+	if u.WireAPI != "" && u.WireAPI != "responses" {
+		return errors.New("wire_api must be omitted or responses")
 	}
 	if err := validBaseURL(u.BaseURL); err != nil {
 		return err
@@ -81,8 +83,49 @@ func invalidModelIDRune(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
+// Supports reports whether a configured model can serve the requested native operation.
+func (m Model) Supports(path string) bool {
+	operation := map[string]string{"/v1/responses": "responses", "/v1/responses/compact": "responses_compact", "/v1/chat/completions": "chat_completions", "/v1/embeddings": "embeddings", "/v1/audio/transcriptions": "transcriptions"}[path]
+	if operation == "" {
+		return false
+	}
+	if len(m.Operations) > 0 {
+		for _, candidate := range m.Operations {
+			if candidate == operation {
+				return true
+			}
+		}
+		return false
+	}
+	switch m.Type {
+	case "", "chat":
+		return operation == "responses" || operation == "responses_compact" || operation == "chat_completions"
+	case "embedding":
+		return operation == "embeddings"
+	case "transcription":
+		return operation == "transcriptions"
+	}
+	return false
+}
+
 func (m Model) validate() error {
-	if m.ContextWindow < 1 {
+	switch m.Type {
+	case "", "chat", "embedding", "transcription":
+	default:
+		return fmt.Errorf("unsupported model type %q", m.Type)
+	}
+	seenOps := map[string]bool{}
+	for _, op := range m.Operations {
+		if seenOps[op] {
+			return fmt.Errorf("duplicate operation %q", op)
+		}
+		seenOps[op] = true
+		valid := (m.Type == "" || m.Type == "chat") && (op == "responses" || op == "responses_compact" || op == "chat_completions") || m.Type == "embedding" && op == "embeddings" || m.Type == "transcription" && op == "transcriptions"
+		if !valid {
+			return fmt.Errorf("operation %q incompatible with model type", op)
+		}
+	}
+	if (m.Type == "" || m.Type == "chat") && m.ContextWindow < 1 {
 		return errors.New("context_window must be positive")
 	}
 	seen := map[string]bool{}

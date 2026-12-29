@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -107,5 +108,72 @@ func filterCatalog(resp *http.Response, policy modelPolicy) error {
 	resp.Header.Del("ETag")
 	resp.Header.Del("Content-Md5")
 	resp.Header.Del("Digest")
+	return nil
+}
+
+type allowAllModels struct{}
+
+func (allowAllModels) Allows(string) bool { return true }
+
+// isCodexRequest recognizes the remote catalog query used by Codex and its originator header.
+func isCodexRequest(r *http.Request) bool {
+	_, version := r.URL.Query()["client_version"]
+	return version || codexOriginator(r.Header.Get("Originator"))
+}
+
+// formatCatalog filters the upstream catalog and adapts its shape for the caller.
+func formatCatalog(resp *http.Response, r *http.Request, policy modelPolicy) error {
+	if policy == nil {
+		policy = allowAllModels{}
+	}
+	if err := filterCatalog(resp, policy); err != nil {
+		return err
+	}
+	var result struct {
+		Models []json.RawMessage `json:"models"`
+		Data   []json.RawMessage `json:"data"`
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	if (isCodexRequest(r) && result.Models != nil) || (!isCodexRequest(r) && result.Data != nil) {
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		resp.ContentLength = int64(len(data))
+		return nil
+	}
+	var output any
+	if isCodexRequest(r) {
+		entries := result.Models
+		if entries == nil {
+			entries = make([]json.RawMessage, 0, len(result.Data))
+			for _, item := range result.Data {
+				id, _ := fieldString(item, "id")
+				entries = append(entries, modelInfo(id, config.Model{Tools: true}, len(entries)))
+			}
+		}
+		output = map[string]any{"models": entries}
+	} else {
+		entries := result.Data
+		if entries == nil {
+			entries = make([]json.RawMessage, 0, len(result.Models))
+			for _, item := range result.Models {
+				id, _ := fieldString(item, "slug")
+				encoded, _ := json.Marshal(map[string]any{"id": id, "object": "model", "owned_by": "mag"})
+				entries = append(entries, encoded)
+			}
+		}
+		output = map[string]any{"object": "list", "data": entries}
+	}
+	data, err = json.Marshal(output)
+	if err != nil {
+		return err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	resp.ContentLength = int64(len(data))
+	resp.Header.Del("Content-Length")
 	return nil
 }

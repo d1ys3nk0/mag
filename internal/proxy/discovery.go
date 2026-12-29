@@ -22,7 +22,7 @@ type Endpoint struct {
 
 func localHeaders(in http.Header) http.Header {
 	out := make(http.Header)
-	for _, key := range []string{"Accept", "Content-Type", "User-Agent", "Thread-Id", "Session-Id"} {
+	for _, key := range []string{"Accept", "Content-Type", "Content-Encoding", "User-Agent", "Thread-Id", "Session-Id"} {
 		if value := in.Get(key); value != "" {
 			out.Set(key, value)
 		}
@@ -36,11 +36,25 @@ func (h *handler) discover(w http.ResponseWriter, r *http.Request, route Route) 
 		entries = append(entries, h.subscriptionCatalog(r, route)...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(route.Local)) {
-		entries = append(entries, modelInfo(id, route.Local[id].Model, len(entries)))
+		model := route.Local[id].Model
+		if r.URL.Query().Get("type") != "all" && model.Type != "" && model.Type != "chat" {
+			continue
+		}
+		entries = append(entries, modelInfo(id, model, len(entries)))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "private, no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{"models": entries})
+	if isCodexRequest(r) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"models": entries})
+		return
+	}
+	data := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		if id, ok := fieldString(entry, "slug"); ok {
+			data = append(data, map[string]any{"id": id, "object": "model", "owned_by": "mag"})
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }
 
 // Discovery must still return local models when ChatGPT is unreachable.
@@ -60,9 +74,16 @@ func (h *handler) subscriptionCatalog(r *http.Request, route Route) []json.RawMe
 	if err != nil {
 		return nil
 	}
-	req.URL.RawQuery = r.URL.RawQuery
+	query := r.URL.Query()
+	query.Del("type")
+	req.URL.RawQuery = query.Encode()
 	req.Header = auth.Clone()
 	req.Header.Set("Accept", "application/json")
+	for _, key := range []string{"User-Agent", "Originator"} {
+		if value := r.Header.Get(key); value != "" {
+			req.Header.Set(key, value)
+		}
+	}
 	resp, err := h.transport.RoundTrip(req)
 	if err != nil {
 		return nil
