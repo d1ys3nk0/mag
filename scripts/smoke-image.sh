@@ -105,8 +105,8 @@ with urllib.request.urlopen("https://chatgpt.com/control/seed", context=ssl._cre
     print(response.read().decode())
 PY_SEED
 for name in main second; do
-    python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))[sys.argv[2]], sys.stdout)' "$tmp/sessions.json" "$name" > "$tmp/$name.json"
-    compose run --rm -T -v "$tmp/$name.json:/auth.json:ro" mag auth "$name" --file /auth.json
+    python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))[sys.argv[2]], sys.stdout)' "$tmp/sessions.json" "$name" > "$tmp/seed-$name.json"
+    compose run --rm -T -v "$tmp/seed-$name.json:/auth.json:ro" mag auth "$name" --file /auth.json
 done
 
 compose run --rm -T mag keys create --name Service --group default --group pool > "$tmp/service-key"
@@ -185,7 +185,7 @@ service = json.load(open("/tmp/mag-service-key"))["secret"]
 personal = json.load(open("/tmp/mag-personal-key"))["secret"]
 
 def request(path, session=None, model="gpt-5", key=service):
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "Originator": "codex_cli_rs"}
     if session:
         headers["session-id"] = session
     if key:
@@ -207,7 +207,9 @@ second = request("/pool/v1/responses", "conversation-two")[1]["account"]
 assert {first, second} == {"main", "second"}
 assert request("/pool/v1/responses", "conversation-one")[1]["account"] == first
 assert request("/pool/v1/responses", "conversation-three", "other")[0] == 403
-assert request("/pool/v1/responses")[0] == 400
+sticky = request("/pool/v1/responses")[1]["account"]
+assert request("/pool/v1/responses")[1]["account"] == sticky
+open("/tmp/mag-sticky", "w", encoding="utf-8").write(sticky)
 assert request("/shared/v1/responses", "shared-one", key=personal)[0] == 200
 open("/tmp/mag-binding", "w", encoding="utf-8").write(first)
 PY
@@ -223,9 +225,12 @@ start
 compose exec -T upstream python - <<'PY'
 import json, urllib.request
 key = json.load(open("/tmp/mag-service-key"))["secret"]
-req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "session-id":"conversation-one", "Authorization": "Bearer " + key})
+req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "Originator":"codex_cli_rs", "session-id":"conversation-one", "Authorization": "Bearer " + key})
 with urllib.request.urlopen(req) as response:
     assert json.load(response)["account"] == open("/tmp/mag-binding", encoding="utf-8").read()
+req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gpt-5"}', {"Content-Type":"application/json", "Originator":"codex_cli_rs", "Authorization":"Bearer " + key})
+with urllib.request.urlopen(req) as response:
+    assert json.load(response)["account"] == open("/tmp/mag-sticky", encoding="utf-8").read()
 PY
 compose exec -T mag /mag keys create --name Fresh --group default > "$tmp/fresh-key"
 compose exec -T upstream python -c "import sys; open('/tmp/mag-fresh-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/fresh-key"
