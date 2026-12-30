@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -51,7 +53,7 @@ func TestUsageCheckFailureReturnsServiceUnavailableBeforeSubmission(t *testing.T
 			t.Error("selected upstream while mandatory admission was unavailable")
 			return nil, http.StatusBadGateway
 		}}, 0
-	}, nil, false, store)
+	}, nil, nil, false, store)
 	r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"requested:model"}`))
 	r = r.WithContext(WithUsageSubject(r.Context(), usage.Subject{UserID: "u", KeyID: "k", BudgetID: "b"}))
 	w := httptest.NewRecorder()
@@ -133,7 +135,7 @@ func TestUsageLimitPreventsForwardingHTTPAndWebSocketTurns(t *testing.T) {
 				return Route{Path: "/v1/responses", Target: target, Select: func(context.Context, http.Header) (Source, int) {
 					return usageTestSource{target}, 0
 				}}, 0
-			}, record, false, store)
+			}, record, nil, false, store)
 			assertDenied := func(body []byte) {
 				t.Helper()
 				var failure struct {
@@ -205,5 +207,87 @@ func TestUsageLimitPreventsForwardingHTTPAndWebSocketTurns(t *testing.T) {
 				t.Fatalf("unexpected usage: %+v", report.Usage)
 			}
 		})
+	}
+}
+
+func TestStreamingUsageEnforcedBeforeUpstreamEOF(t *testing.T) {
+	t.Setenv("MAG_DATABASE_URL", "")
+	ctx := t.Context()
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := usage.Open(ctx, db, config.DefaultUsageConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := usage.Subject{UserID: "u", KeyID: "k", BudgetID: "b"}
+	if _, err := store.Set(ctx, usage.Limit{UserID: "u", Model: "m", Unit: "output", Period: "daily", Maximum: 5}); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":5}}}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	record := func(c context.Context, e metrics.Event) {
+		if err := store.Record(ctx, usage.Request{ID: UsageRequestID(c), Subject: subject, Model: e.RequestedModel, Started: e.Started}, UsageMeasurement(e)); err != nil {
+			t.Error(err)
+		}
+	}
+	finished := make(chan metrics.Event, 2)
+	finalRecord := func(c context.Context, e metrics.Event) { record(c, e); finished <- e }
+	handler := NewUsageRouter(func(string, string) (Route, int) {
+		return Route{Path: "/v1/responses", Target: target, Select: func(context.Context, http.Header) (Source, int) { return usageTestSource{target}, 0 }}, 0
+	}, finalRecord, record, false, store)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(WithUsageSubject(r.Context(), subject)))
+	}))
+	defer server.Close()
+	request := func() *http.Response {
+		r, err := http.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first := request()
+	reader := bufio.NewReader(first.Body)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	second := request()
+	second.Body.Close()
+	if second.StatusCode != http.StatusTooManyRequests {
+		close(release)
+		t.Fatalf("status before EOF = %d, want 429", second.StatusCode)
+	}
+	close(release)
+	io.Copy(io.Discard, reader)
+	first.Body.Close()
+	var completed metrics.Event
+	for range 2 {
+		e := <-finished
+		if e.Outcome == "success" {
+			completed = e
+		}
+	}
+	if completed.BytesIn == 0 || completed.BytesOut == 0 {
+		t.Fatalf("missing final byte counts: %+v", completed)
+	}
+	report, err := store.Report(ctx, subject, "daily", time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Usage.Requests != 2 || report.Usage.Units["output"] != 5 {
+		t.Fatalf("usage after EOF: %+v", report.Usage)
 	}
 }

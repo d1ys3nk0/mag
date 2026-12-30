@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/d1ys3nk0/mag/internal/usage"
 )
 
 // Source resolves supported routes and supplies the selected profile's authorization.
@@ -27,12 +29,13 @@ type Source interface {
 }
 
 type handler struct {
-	resolve   Resolve
-	key       string
-	transport *http.Transport
-	record    Recorder
-	monitor   bool
-	budgets   UsageChecker
+	resolve    Resolve
+	key        string
+	transport  *http.Transport
+	record     Recorder
+	accounting Recorder
+	monitor    bool
+	budgets    UsageChecker
 }
 
 // New creates a proxy. A non-empty key requires incoming bearer authentication.
@@ -98,6 +101,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var session sessionObservation
 	var monitorForwarded, websocketHandled bool
 	websocketRequest := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	if h.accounting != nil && !websocketRequest {
+		r = r.WithContext(context.WithValue(r.Context(), usageRequestIDKey{}, usage.NewID()))
+	}
 	started := time.Now()
 	var model string
 	if h.record != nil {
@@ -383,7 +389,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			_, tracksQuota := source.(interface{ QuotaRejected(time.Time) })
 			if response.StatusCode >= 200 && response.StatusCode < 300 && ((observed != nil && route.Path != "/v1/models") || (tracksQuota && (chat || responses || compact))) {
-				body = observeBody(response, observed, nil)
+				body = observeBody(response, observed, func() {
+					if body.sse && h.accounting != nil && observed != nil {
+						observed.requestedModel = model
+						observed.finish(r.Context(), h.accounting, "http", "success")
+					}
+				})
 				if tracksQuota {
 					observeQuota(body, source)
 				}

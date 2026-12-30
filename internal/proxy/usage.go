@@ -14,6 +14,13 @@ import (
 )
 
 type usageSubjectKey struct{}
+type usageRequestIDKey struct{}
+
+// UsageRequestID identifies repeated accounting updates for one HTTP request.
+func UsageRequestID(ctx context.Context) string {
+	id, _ := ctx.Value(usageRequestIDKey{}).(string)
+	return id
+}
 
 func WithUsageSubject(ctx context.Context, subject usage.Subject) context.Context {
 	return context.WithValue(ctx, usageSubjectKey{}, subject)
@@ -28,10 +35,10 @@ type UsageChecker interface {
 	Check(context.Context, usage.Request) error
 }
 
-// NewUsageRouter checks consumption budgets on inference requests and WebSocket turns.
-func NewUsageRouter(resolve Resolve, record Recorder, monitor bool, budgets UsageChecker) http.Handler {
+// NewUsageRouter checks budgets and records terminal stream usage before the response closes.
+func NewUsageRouter(resolve Resolve, record, accounting Recorder, monitor bool, budgets UsageChecker) http.Handler {
 	h := newRouter(resolve, "", record, monitor)
-	h.budgets = budgets
+	h.budgets, h.accounting = budgets, accounting
 	return h
 }
 

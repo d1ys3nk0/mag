@@ -71,7 +71,11 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		if started.IsZero() {
 			started = time.Now()
 		}
-		request := usageaccount.Request{ID: usageaccount.NewID(), Subject: subject, Model: model, Service: svc, Started: started}
+		id := proxy.UsageRequestID(ctx)
+		if id == "" {
+			id = usageaccount.NewID()
+		}
+		request := usageaccount.Request{ID: id, Subject: subject, Model: model, Service: svc, Started: started}
 		if err := budgets.Record(writeCtx, request, measurement); err != nil {
 			reporter.persistenceFailure()
 		}
@@ -102,7 +106,11 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			monitor.record(event)
 		}
 	}
-	forward := proxy.NewUsageRouter(routes.Resolve, record, monitor != nil, budgets)
+	account := func(ctx context.Context, event metrics.Event) {
+		key := router.AuthenticatedKey(ctx)
+		recordUsage(ctx, keyUsageSubject(key), event.RequestedModel, "", event.Started, proxy.UsageMeasurement(event))
+	}
+	forward := proxy.NewUsageRouter(routes.Resolve, record, account, monitor != nil, budgets)
 	var native *service.Proxy
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		group, _, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
