@@ -8,9 +8,13 @@ Optionally set `MAG_ENCRYPTION_KEY` to standard base64 encoding of exactly 32 ra
 
 This release does not import the previous file-based state. Provision a new database, reissue client keys, reauthenticate subscriptions and update clients. Prior affinity, job ledger and monitoring history do not migrate. Keep the old state and its compatible release for recovery; restoring stale database backups can restore revoked grants or expired OAuth sessions.
 
-The standalone [Compose example](../compose.yml) persists `/data`. The [PostgreSQL example](../compose.postgres.yml) starts two MAG services against an independently provisioned database; it does not provision PostgreSQL or a load balancer. Supply `MAG_DATABASE_URL`, the optional shared encryption key and referenced secrets to Compose, provide `config.yaml`, and put a readiness-aware load balancer in front of both published ports. Use the same environment for one-off `mag auth` and `mag keys` commands. Do not mount a shared SQLite file for active-active replicas.
+The standalone [Compose example](../compose.yml) persists `/data`. The [PostgreSQL example](../compose.postgres.yml) starts two MAG services against an independently provisioned database; it does not provision PostgreSQL or a load balancer. Supply `MAG_DATABASE_URL`, the optional shared encryption key and referenced secrets to Compose, provide `config.yaml`, then run `docker compose -f compose.postgres.yml up -d`. Put a readiness-aware load balancer in front of both published ports. Use the same environment for one-off `mag auth` and `mag keys` commands. Do not mount a shared SQLite file for active-active replicas.
 
 `GET /readyz` and `HEAD /readyz` require no client key. They return 200 when the database is reachable and the server is accepting work, 503 during drain or database failure, and 405 for other methods. A successful readiness probe is not a guarantee of upstream availability. Restrict access to the listener and terminate TLS for remote traffic.
+
+## OAuth recovery
+
+Before exchanging a refresh token, MAG commits an attempt fence in the shared database. If the exchange outcome is unknown, MAG does not replay the old refresh token: after the attempt deadline (about 55 seconds), reauthenticate the subscription with `mag auth`. Login or logout replaces the pending attempt immediately, and an older exchange cannot overwrite that change. HTTP 429 publishes a shared retry deadline using `Retry-After` with a minimum five-second delay. A database failure while saving an exchange can also leave the outcome unknown; restore database connectivity and reauthenticate when required.
 
 ## Rolling upgrades and rollback
 
