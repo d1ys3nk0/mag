@@ -85,7 +85,7 @@ func Open(root string) (*Store, error) {
 		s.Close()
 		return nil, errors.New("connect to MAG database")
 	}
-	if err := s.Init(ctx,
+	if err := s.bootstrap(ctx,
 		`CREATE TABLE IF NOT EXISTS mag_state (namespace TEXT NOT NULL, item_key TEXT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (namespace,item_key))`,
 	); err != nil {
 		s.Close()
@@ -100,11 +100,52 @@ func Open(root string) (*Store, error) {
 
 func (s *Store) Close() error { return s.DB.Close() }
 
-// Init applies additive statements atomically and serializes concurrent schema
-// initialization. PostgreSQL's two-integer advisory locks are separate from
-// the single-key locks used for state updates.
-func (s *Store) Init(ctx context.Context, statements ...string) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
+// Init applies one immutable additive migration. Check the marker before
+// taking any DDL locks, and again under the schema lock for concurrent starts.
+func (s *Store) Init(ctx context.Context, migration string, statements ...string) error {
+	const applied = `SELECT EXISTS (SELECT 1 FROM mag_state WHERE namespace='' AND item_key=?)`
+	var done bool
+	if err := s.DB.QueryRowContext(ctx, Bind(s.Postgres, applied), migration).Scan(&done); err != nil || done {
+		return err
+	}
+	return s.schemaTransaction(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, Bind(s.Postgres, applied), migration).Scan(&done); err != nil || done {
+			return err
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, Bind(s.Postgres, `INSERT INTO mag_state(namespace,item_key,data) VALUES('',?,?)`), migration, []byte{1})
+		return err
+	})
+}
+
+func (s *Store) bootstrap(ctx context.Context, statement string) error {
+	query := `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='mag_state')`
+	if s.Postgres {
+		query = `SELECT to_regclass('mag_state') IS NOT NULL`
+	}
+	var exists bool
+	if err := s.DB.QueryRowContext(ctx, query).Scan(&exists); err != nil || exists {
+		return err
+	}
+	return s.schemaTransaction(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, query).Scan(&exists); err != nil || exists {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, statement)
+		return err
+	})
+}
+
+func (s *Store) schemaTransaction(ctx context.Context, apply func(*sql.Tx) error) error {
+	var options *sql.TxOptions
+	if s.Postgres {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.DB.BeginTx(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -114,10 +155,8 @@ func (s *Store) Init(ctx context.Context, statements ...string) error {
 			return err
 		}
 	}
-	for _, stmt := range statements {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
+	if err := apply(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

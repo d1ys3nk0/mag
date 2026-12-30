@@ -143,7 +143,7 @@ func Open(dir string) (*Store, error) {
 }
 
 func FromStore(db *state.Store) (*Store, error) {
-	if err := db.Init(context.Background(),
+	if err := db.Init(context.Background(), "schema-usage-v1",
 		`CREATE TABLE IF NOT EXISTS mag_usage_totals (kind TEXT NOT NULL, series TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind,series))`,
 	); err != nil {
 		return nil, err

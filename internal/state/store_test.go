@@ -2,11 +2,13 @@ package state_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"os"
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/state"
 )
@@ -104,5 +106,44 @@ func TestOAuthEncryption(t *testing.T) {
 	v, err := s.Get(ctx, "oauth", "account")
 	if err != nil || string(v) != token {
 		t.Fatalf("could not read OAuth state after restart: %v", err)
+	}
+}
+
+func TestInitializedSchemaSkipsDDLOnRestart(t *testing.T) {
+	dsn := os.Getenv("MAG_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+	}
+	t.Setenv("MAG_DATABASE_URL", dsn)
+	dir := t.TempDir()
+	serving, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serving.Close()
+	ctx := t.Context()
+	migration := "test-schema-" + dir
+	const create = `CREATE TABLE IF NOT EXISTS mag_test_live_schema (id BIGINT PRIMARY KEY, title TEXT NOT NULL)`
+	const index = `CREATE INDEX IF NOT EXISTS mag_test_live_schema_title ON mag_test_live_schema(title)`
+	if err := serving.Init(ctx, migration, create, index); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := serving.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO mag_test_live_schema VALUES(1,'in-flight')`); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	start, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := replacement.Init(start, migration, create, index); err != nil {
+		t.Fatalf("replacement blocked by live table writes: %v", err)
 	}
 }

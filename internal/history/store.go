@@ -37,7 +37,7 @@ func Open(dir string) (*Store, error) {
 
 func FromStore(db *state.Store) (*Store, error) {
 	s := &Store{db: db.DB, postgres: db.Postgres}
-	if err := db.Init(context.Background(),
+	if err := db.Init(context.Background(), "schema-history-v1",
 		`CREATE TABLE IF NOT EXISTS mag_history_sessions (id TEXT PRIMARY KEY, last_activity BIGINT NOT NULL, data TEXT NOT NULL, started_ns BIGINT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS mag_history_activity ON mag_history_sessions(last_activity)`,
 		`CREATE INDEX IF NOT EXISTS mag_history_started ON mag_history_sessions(started_ns)`,
