@@ -127,7 +127,7 @@ func FromStoreWithUsage(db *state.Store, groups map[string]config.Group, observe
 		return nil, fmt.Errorf("open native job ledger: %w", err)
 	}
 	if budgets != nil {
-		if err := initJobUsage(db); err != nil {
+		if err := initJobUsage(db, budgets.UncertainJobTimeout()); err != nil {
 			return nil, fmt.Errorf("open native job usage bindings: %w", err)
 		}
 	}

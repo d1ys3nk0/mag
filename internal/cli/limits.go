@@ -255,7 +255,7 @@ func writeUsage(out io.Writer, report UsageReport) error {
 			printUsageSummary(w, report.Historical.Metrics)
 		}
 		if report.Historical.Jobs != nil {
-			fmt.Fprintln(w, "\nHistorical lifetime · terminal service jobs at activation")
+			fmt.Fprintln(w, "\nHistorical lifetime · service jobs submitted before activation")
 			printUsageSummary(w, report.Historical.Jobs)
 		}
 	}
@@ -264,11 +264,14 @@ func writeUsage(out io.Writer, report UsageReport) error {
 	if len(report.ActiveJobs) != 0 {
 		fmt.Fprintln(w, "\nActive jobs\tService\tStatus\tStarted\tUncertain until")
 		for _, job := range report.ActiveJobs {
-			expires := "—"
+			starts, expires := "unknown", "—"
+			if job.StartedAt != nil {
+				starts = job.StartedAt.Format(time.RFC3339)
+			}
 			if job.ExpiresAt != nil {
 				expires = job.ExpiresAt.Format(time.RFC3339)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", job.ID, job.Service, job.Status, job.StartedAt.Format(time.RFC3339), expires)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", job.ID, job.Service, job.Status, starts, expires)
 		}
 	}
 	return w.Flush()

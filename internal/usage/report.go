@@ -306,7 +306,18 @@ func (s *Store) historicalMetrics(ctx context.Context, matches func(string, stri
 }
 
 func (s *Store) historicalJobs(ctx context.Context, matches func(string, string) bool) (*Summary, error) {
-	rows, err := s.db.DB.QueryContext(ctx, `SELECT service,owner_id,key_id,state,units,missing FROM mag_usage_legacy_jobs`)
+	query := `SELECT service,owner_id,key_id,state,units,missing FROM mag_usage_legacy_jobs`
+	var migrated bool
+	if err := s.db.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mag_state
+		WHERE namespace='' AND item_key='schema-job-usage-legacy-running-v1')`).Scan(&migrated); err != nil {
+		return nil, err
+	}
+	if migrated {
+		query += ` UNION ALL SELECT j.service,j.owner_id,j.key_id,j.state,j.units,j.missing
+			FROM mag_job_usage u JOIN mag_jobs j USING (group_name,service,origin,id)
+			WHERE u.usage_id LIKE 'legacy-%' AND j.state<>''`
+	}
+	rows, err := s.db.DB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

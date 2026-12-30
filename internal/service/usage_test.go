@@ -1,9 +1,11 @@
 package service_test
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -119,5 +121,125 @@ func verifyAsyncUsage(t *testing.T) {
 	if report.Usage.Requests != 1 || report.Usage.Units["audio_seconds"] != 4 ||
 		report.Usage.Gaps["audio_seconds"] != 0 || report.RotationUsage.Units["audio_seconds"] != 4 {
 		t.Fatalf("unexpected submission usage: %+v, rotation: %+v", report.Usage, report.RotationUsage)
+	}
+}
+
+func TestRunningLegacyJobOccupiesCapacityUntilTerminal(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "postgres" {
+				dsn = os.Getenv("MAG_TEST_DATABASE_URL")
+				if dsn == "" {
+					t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+				}
+				pool, err := sql.Open("pgx", dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+				schema := "job_migration_" + strings.ReplaceAll(usage.NewID(), "-", "")
+				if _, err := pool.Exec("CREATE SCHEMA " + schema); err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Exec("DROP SCHEMA " + schema + " CASCADE")
+				uri, err := url.Parse(dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				query := uri.Query()
+				query.Set("search_path", schema)
+				uri.RawQuery = query.Encode()
+				dsn = uri.String()
+			}
+			t.Setenv("MAG_DATABASE_URL", dsn)
+			ctx := t.Context()
+			db, err := state.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var submitted atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.WriteHeader(202)
+					if submitted.Add(1) > 1 {
+						return
+					}
+					fmt.Fprint(w, `{"id":"legacy-job","status":"queued"}`)
+					return
+				}
+				fmt.Fprint(w, `{"id":"legacy-job","status":"completed","duration_seconds":3.5}`)
+			}))
+			defer server.Close()
+			groups := map[string]config.Group{"apps": {Services: map[string]config.Service{"audio": {
+				BaseURL: server.URL, Unauthenticated: true, Adapter: "pyannote",
+				Routes: []config.ServiceRoute{{Method: "POST", Path: "/v1/jobs"}, {Method: "GET", Path: "/v1/jobs/{id}"}},
+			}}}}
+			key := usage.NewID()
+			subject := usage.Subject{UserID: usage.NewID(), KeyID: key, BudgetID: key}
+			request := func(p *service.Proxy, method, path string, want int) {
+				t.Helper()
+				r := httptest.NewRequest(method, "/apps/audio"+path, nil)
+				w := httptest.NewRecorder()
+				p.Serve(w, r, "apps", "audio", path, service.Caller{OwnerID: subject.UserID, KeyID: key, UsageSubject: subject})
+				if w.Code != want {
+					t.Fatalf("%s %s got %d, want %d: %s", method, path, w.Code, want, w.Body)
+				}
+			}
+			legacy, err := service.FromStore(db, groups, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request(legacy, http.MethodPost, "/v1/jobs", 202)
+			request(legacy, http.MethodPost, "/v1/jobs", 502)
+			// A crash can leave the original submission timestamp. Normal legacy
+			// error handling instead wrote zero to indicate an unknown outcome.
+			if _, err := db.DB.ExecContext(ctx, state.Bind(db.Postgres, `UPDATE mag_job_submissions SET since=? WHERE key_id=?`),
+				time.Now().Unix(), key); err != nil {
+				t.Fatal(err)
+			}
+			legacy.Close()
+			budgets, err := usage.Open(ctx, db, config.DefaultUsageConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := budgets.Set(ctx, usage.Limit{BudgetID: key, Unit: "concurrent_jobs", Maximum: 1}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				p, err := service.FromStoreWithUsage(db, groups, nil, budgets)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				report, err := budgets.Report(ctx, subject, "lifetime", time.Now(), []string{key})
+				if err != nil || len(report.ActiveJobs) != 2 || report.ActiveJobs[0].Status != "running" ||
+					report.ActiveJobs[0].StartedAt != nil || report.ActiveJobs[1].Status != "uncertain" ||
+					report.ActiveJobs[1].StartedAt == nil || report.ActiveJobs[1].ExpiresAt == nil {
+					t.Fatalf("migrated active jobs = %+v (%v)", report.ActiveJobs, err)
+				}
+				request(p, http.MethodPost, "/v1/jobs", 429)
+			}
+			p, err := service.FromStoreWithUsage(db, groups, nil, budgets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			request(p, http.MethodGet, "/v1/jobs/legacy-job", 200)
+			report, err := budgets.Report(ctx, subject, "lifetime", time.Now(), []string{key})
+			if err != nil || len(report.ActiveJobs) != 1 || report.ActiveJobs[0].Status != "uncertain" ||
+				report.Usage.Units["audio_seconds"] != 0 ||
+				report.Historical == nil || report.Historical.Jobs == nil || report.Historical.Jobs.Units["audio_seconds"] != 3.5 {
+				t.Fatalf("legacy terminal result = %+v (%v)", report, err)
+			}
+			if err := budgets.UpdateJob(ctx, report.ActiveJobs[0].ID, "released"); err != nil {
+				t.Fatal(err)
+			}
+			report, err = budgets.Report(ctx, subject, "lifetime", time.Now(), []string{key})
+			if err != nil || len(report.ActiveJobs) != 0 {
+				t.Fatalf("manual release = %+v (%v)", report.ActiveJobs, err)
+			}
+		})
 	}
 }

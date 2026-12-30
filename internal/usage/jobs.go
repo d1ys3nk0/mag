@@ -11,6 +11,8 @@ import (
 
 const activeJobs = `(status='running' OR (status='uncertain' AND expires_ns>?))`
 
+func (s *Store) UncertainJobTimeout() time.Duration { return s.cfg.UncertainJobTimeout }
+
 func (s *Store) countJobs(ctx context.Context, db reader, limit Limit, now time.Time) (int64, error) {
 	column := "user_id"
 	if limit.UserID == "" {
@@ -108,7 +110,7 @@ type ActiveJob struct {
 	Service   string     `json:"service"`
 	KeyID     string     `json:"key_id"`
 	Status    string     `json:"status"`
-	StartedAt time.Time  `json:"started_at"`
+	StartedAt *time.Time `json:"started_at"`
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
@@ -133,7 +135,10 @@ func (s *Store) activeJobs(ctx context.Context, subject Subject, now time.Time) 
 		if err := rows.Scan(&j.ID, &j.Service, &j.KeyID, &j.Status, &started, &expires); err != nil {
 			return nil, err
 		}
-		j.StartedAt = time.Unix(0, started).UTC()
+		if started != 0 {
+			at := time.Unix(0, started).UTC()
+			j.StartedAt = &at
+		}
 		if j.Status == "uncertain" {
 			until := time.Unix(0, expires).UTC()
 			j.ExpiresAt = &until
