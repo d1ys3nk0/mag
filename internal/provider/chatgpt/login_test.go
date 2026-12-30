@@ -4,15 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 )
 
 func TestCodexLoginUsesIsolatedHome(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake Codex uses a POSIX shell")
-	}
 	for _, method := range []string{"web", "device"} {
 		t.Run(method, func(t *testing.T) {
 			bin := t.TempDir()
