@@ -33,9 +33,18 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 		if current.Revoked {
 			return errReauthenticate
 		}
+		claims, err := readClaims(current.AccessToken)
+		if err != nil {
+			return err
+		}
+		usable := !c.forceRefresh && time.Until(time.Unix(claims.Expires, 0)) > time.Minute
 		if current.RefreshUntil != 0 {
 			if time.Now().UnixMilli() >= current.RefreshUntil {
 				return fmt.Errorf("ChatGPT refresh outcome is unknown: %w", errReauthenticate)
+			}
+			if usable && !proactive {
+				c.acceptShared(current, false)
+				return nil
 			}
 			timer := time.NewTimer(100 * time.Millisecond)
 			select {
@@ -49,9 +58,8 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 		if c.acceptShared(current, false) {
 			proactive = false
 		}
-		claims, err := readClaims(current.AccessToken)
-		if err != nil {
-			return err
+		if !proactive && !c.forceRefresh && time.Until(time.Unix(claims.Expires, 0)) > time.Minute {
+			return nil
 		}
 
 		if retryAt := time.UnixMilli(current.RetryAt); time.Now().Before(retryAt) {
@@ -59,9 +67,7 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 			c.retryAfter, c.retryError = retryAt, err
 			return err
 		}
-		if !proactive && !c.forceRefresh && time.Until(time.Unix(claims.Expires, 0)) > time.Minute {
-			return nil
-		}
+
 		if time.Now().Before(c.retryAfter) {
 			return c.retryError
 		}
@@ -71,7 +77,12 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 		attempt := current
 		attempt.Revision = rand.Text()
 		attempt.RefreshUntil = time.Now().Add(c.http.Timeout + 10*time.Second).UnixMilli()
-		claimed, err := replaceShared(ctx, store, current, attempt)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		claimCtx, stopClaim := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		claimed, err := replaceSharedRecord(claimCtx, store, current, attempt, ctx.Err)
+		stopClaim()
 		if err != nil {
 			c.deferRetry(err, 0)
 			return err
@@ -80,7 +91,7 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 			continue
 		}
 
-		exchangeCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(attempt.RefreshUntil).Add(-5*time.Second))
+		exchangeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.UnixMilli(attempt.RefreshUntil).Add(-5*time.Second))
 		next, exchangeErr := c.refresh(exchangeCtx, current)
 		cancel()
 		switch {
@@ -118,6 +129,10 @@ func (c *Client) ensureShared(ctx context.Context, store provider.SharedStore, p
 }
 
 func replaceShared(ctx context.Context, store provider.SharedStore, expected, next credentials) (bool, error) {
+	return replaceSharedRecord(ctx, store, expected, next, nil)
+}
+
+func replaceSharedRecord(ctx context.Context, store provider.SharedStore, expected, next credentials, beforeWrite func() error) (bool, error) {
 	replaced := false
 	err := store.UpdateContext(ctx, func(latest []byte) ([]byte, error) {
 		if latest == nil {
@@ -129,6 +144,11 @@ func replaceShared(ctx context.Context, store provider.SharedStore, expected, ne
 		}
 		if stored != expected {
 			return latest, nil
+		}
+		if beforeWrite != nil {
+			if err := beforeWrite(); err != nil {
+				return nil, err
+			}
 		}
 		replaced = true
 		return json.Marshal(next)
@@ -144,10 +164,11 @@ func (c *Client) acceptShared(next credentials, issued bool) bool {
 		}
 		return false
 	}
+	keepForced := c.forceRefresh && c.current != nil && c.current.AccessToken == next.AccessToken && next.RetryAt != 0
 	c.current = &next
 	c.pending = nil
 	c.generation++
-	c.forceRefresh = false
+	c.forceRefresh = keepForced
 	c.retryAfter = time.Time{}
 	c.retryError = nil
 	c.retryCount = 0

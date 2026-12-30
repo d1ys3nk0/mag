@@ -450,7 +450,90 @@ func TestRefreshRateLimitBackoffIsShared(t *testing.T) {
 			t.Fatal("rate-limited expired authorization was accepted")
 		}
 	}
+	raw, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := decodeStored(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.AccessToken = fixtureJWT(time.Now().Add(4 * time.Minute))
+	raw, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := New(store).Authorization(t.Context()); err != nil {
+		t.Fatalf("retry deadline hid a healthy bearer: %v", err)
+	}
 	if attempts.Load() != 1 {
 		t.Fatalf("token exchanges: %d", attempts.Load())
+	}
+}
+
+func TestUsableBearerDuringPeerRefreshAndCallerCancellation(t *testing.T) {
+	t.Setenv("MAG_DATABASE_URL", "")
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := databaseStore{db: db, key: "usable-during-refresh"}
+	old := fixtureStored(time.Now().Add(4 * time.Minute))
+	if err := store.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := decodeStored(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	next := fixtureJWT(time.Now().Add(time.Hour))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": next, "refresh_token": "rotated"})
+	}))
+	defer upstream.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	leader, peer := New(store), New(store)
+	leader.tokenURL = upstream.URL
+	_, generation, err := leader.Authorization(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader.Invalidate(generation)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { _, _, err := leader.Authorization(ctx); finished <- err }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("issuer did not see exchange")
+	}
+	cancel()
+	peerCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	headers, _, err := peer.Authorization(peerCtx)
+	if err != nil || headers.Get("Authorization") != "Bearer "+initial.AccessToken {
+		t.Fatalf("valid bearer was blocked by the peer marker: %v", err)
+	}
+	close(release)
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader caller result: %v", err)
+	}
+	headers, _, err = peer.Authorization(t.Context())
+	if err != nil || headers.Get("Authorization") != "Bearer "+next {
+		t.Fatalf("rotation was discarded after caller cancellation: %v", err)
 	}
 }
