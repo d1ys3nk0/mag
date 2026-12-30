@@ -2,6 +2,8 @@
 package clientkey
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,24 +12,47 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
-	"golang.org/x/sys/unix"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
-const registryFile = "client-keys.json"
+const registryNamespace = "client-keys"
+const registryKey = "grants"
 
 type Registry struct {
-	root string
+	root  string
+	store *state.Store
 }
 
 // Open retains the state directory, with no cached grant or open file.
 func Open(root string) Registry { return Registry{root: root} }
+
+// FromStore reuses the service's state connection pool.
+func FromStore(root string, store *state.Store) Registry {
+	return Registry{root: root, store: store}
+}
+
+func (r Registry) postgres() bool {
+	if r.store != nil {
+		return r.store.Postgres
+	}
+	return os.Getenv("MAG_DATABASE_URL") != ""
+}
+
+func (r Registry) openStore() (*state.Store, func(), error) {
+	if r.store != nil {
+		return r.store, func() {}, nil
+	}
+	store, err := state.Open(r.root)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, func() { _ = store.Close() }, nil
+}
 
 type Key struct {
 	ID          string   `json:"id"`
@@ -123,9 +148,6 @@ func (r Registry) Replace(id string) (Key, string, error) {
 }
 
 func (r Registry) issue(claim func([]record) (record, error)) (Key, string, error) {
-	if err := os.MkdirAll(r.root, 0700); err != nil {
-		return Key{}, "", err
-	}
 	var issued record
 	var secret string
 	err := r.update(func(records []record) ([]record, error) {
@@ -155,7 +177,13 @@ func (r Registry) issue(claim func([]record) (record, error)) (Key, string, erro
 }
 
 func (r Registry) List() ([]Key, error) {
-	records, err := r.load()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return r.ListContext(ctx)
+}
+
+func (r Registry) ListContext(ctx context.Context) ([]Key, error) {
+	records, err := r.load(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -188,11 +216,13 @@ func (r Registry) Authorize(secret, group string) (string, error) {
 
 // Authenticate admits a credential using the latest published grant.
 func (r Registry) Authenticate(secret, group string) (Key, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if secret == "" {
 		return Key{}, nil
 	}
 	prefix, _, _ := strings.Cut(secret, ".")
-	records, err := r.load()
+	records, err := r.load(ctx)
 	if err != nil {
 		return Key{}, err
 	}
@@ -233,26 +263,26 @@ func validScopes(scopes []string) bool {
 	return true
 }
 
-func (r Registry) load() ([]record, error) {
-	path := filepath.Join(r.root, registryFile)
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) {
+func (r Registry) load(ctx context.Context) ([]record, error) {
+	store, closeStore, err := r.openStore()
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
+	raw, err := store.Get(ctx, registryNamespace, registryKey)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRegistry(raw)
+}
+
+func decodeRegistry(raw []byte) ([]record, error) {
+	if raw == nil {
 		return []record{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("key registry must be an owner-only regular file")
 	}
 	invalid := errors.New("invalid key registry")
 	var records []record
-	dec := json.NewDecoder(f)
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&records); err != nil || records == nil {
 		return nil, invalid
@@ -277,81 +307,22 @@ func (r Registry) load() ([]record, error) {
 }
 
 func (r Registry) update(change func([]record) ([]record, error)) error {
-	lock, err := os.OpenFile(filepath.Join(r.root, registryFile+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	store, closeStore, err := r.openStore()
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	// Closing the lock descriptor releases it after publication and sync.
-	records, err := r.load()
-	if err != nil {
-		return err
-	}
-	if len(records) == 0 {
-		if err := r.syncStatePath(); err != nil {
-			return err
-		}
-	}
-	records, err = change(records)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(r.root, ".client-keys-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if err := json.NewEncoder(f).Encode(records); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), filepath.Join(r.root, registryFile)); err != nil {
-		return err
-	}
-	return syncDir(r.root)
-}
-
-// Creation may race another process creating the same hierarchy. Also sync
-// directories that already exist because the other process may not have
-// synced their parent entries.
-func (r Registry) syncStatePath() error {
-	path, err := filepath.EvalSymlinks(r.root)
-	if err != nil {
-		return err
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	for parent := filepath.Dir(path); parent != path; parent = filepath.Dir(path) {
-		err := syncDir(parent)
-		if errors.Is(err, os.ErrPermission) && errors.Is(unix.Faccessat(unix.AT_FDCWD, parent, unix.W_OK, unix.AT_EACCESS), unix.EACCES) {
-			// A traversal-only ancestor without effective write access is an
-			// existing boundary. This operator cannot have added its child.
-			return nil
-		}
+	defer closeStore()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return store.Update(ctx, registryNamespace, registryKey, func(raw []byte) ([]byte, error) {
+		records, err := decodeRegistry(raw)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		path = parent
-	}
-	return nil
-}
-
-func syncDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+		records, err = change(records)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(records)
+	})
 }

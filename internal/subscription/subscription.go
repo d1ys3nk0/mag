@@ -1,4 +1,4 @@
-// Package subscription manages configured credential stores and process locks.
+// Package subscription manages configured subscription clients.
 package subscription
 
 import (
@@ -10,27 +10,27 @@ import (
 	"regexp"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/config"
-	"github.com/d1ys3nk0/mag/internal/credential"
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/provider/chatgpt"
 	"github.com/d1ys3nk0/mag/internal/secret"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
-var ErrBusy = errors.New("subscription is in use")
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 type Manager struct {
-	root string
+	root  string
+	store *state.Store
 }
 type Subscription struct {
 	Provider string
 	Client   provider.Client
-	store    *credential.Store
-	lock     *os.File
+	store    *state.Store
+	name     string
+	writable bool
 }
 
 // StateRoot resolves the MAG state directory without opening any stores.
@@ -52,15 +52,16 @@ func Open() (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{root, filepath.Join(root, "locks"), filepath.Join(root, "credentials")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
+	store, err := state.Open(root)
+	if err != nil {
+		return nil, err
 	}
-	return &Manager{root: root}, nil
+	return &Manager{root: root, store: store}, nil
 }
 
-func (m *Manager) Root() string { return m.root }
+func (m *Manager) Root() string        { return m.root }
+func (m *Manager) Store() *state.Store { return m.store }
+func (m *Manager) Close() error        { return m.store.Close() }
 func (m *Manager) Read(name, kind string) (*Subscription, error) {
 	if !validName.MatchString(name) {
 		return nil, fmt.Errorf("invalid subscription %q", name)
@@ -68,7 +69,7 @@ func (m *Manager) Read(name, kind string) (*Subscription, error) {
 	if kind != "chatgpt" {
 		return nil, fmt.Errorf("unsupported provider %q", kind)
 	}
-	s := &Subscription{Provider: kind, store: credential.New(m.root, name)}
+	s := &Subscription{Provider: kind, store: m.store, name: name}
 	s.Client = chatgpt.New(s)
 	return s, nil
 }
@@ -77,27 +78,17 @@ func (m *Manager) Acquire(name, kind string) (*Subscription, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(m.root, "locks", name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, ErrBusy
-		}
-		return nil, err
-	}
-	s.lock = f
+	s.writable = true
 	return s, nil
 }
 
-// Registry holds one locked client for each configured subscription.
+// Registry holds one client for each configured subscription.
 type Registry struct {
 	InitialUsage   map[string]provider.UsageReading
 	Subscriptions  map[string]*Subscription
 	UpstreamTokens map[string]string
 	Root           string
+	Store          *state.Store
 	cancel         context.CancelFunc
 	maintenance    sync.WaitGroup
 }
@@ -141,7 +132,7 @@ func (m *Manager) Delete(name string) error {
 	return s.Delete()
 }
 
-// Start acquires every lock before validating credentials with bounded concurrency.
+// Start validates credentials with bounded concurrency.
 func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, error) {
 	names := make([]string, 0, len(cfg.Subscriptions))
 	for name := range cfg.Subscriptions {
@@ -152,6 +143,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 		Subscriptions:  make(map[string]*Subscription, len(names)),
 		UpstreamTokens: make(map[string]string, len(cfg.Upstreams)),
 		Root:           m.root,
+		Store:          m.store,
 	}
 	for name, upstream := range cfg.Upstreams {
 		if upstream.Unauthenticated {
@@ -166,7 +158,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 	}
 
 	// A mixed group can still serve local models when its ChatGPT session is
-	// unavailable. A failed lock acquisition remains fatal for every subscription.
+	// unavailable.
 	mixed := make(map[string]bool)
 	for _, group := range cfg.Groups {
 		if len(group.Upstreams) != 0 {
@@ -218,28 +210,39 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config) (*Registry, err
 	}
 	return r, nil
 }
-func (s *Subscription) Load() ([]byte, error) { return s.store.Load() }
+
+const oauthNamespace = "oauth"
+
+func (s *Subscription) Load() ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.LoadContext(ctx)
+}
+
+func (s *Subscription) LoadContext(ctx context.Context) ([]byte, error) {
+	raw, err := s.store.Get(ctx, oauthNamespace, s.name)
+	if err == nil && raw == nil {
+		return nil, os.ErrNotExist
+	}
+	return raw, err
+}
+
+func (s *Subscription) UpdateContext(ctx context.Context, update func([]byte) ([]byte, error)) error {
+	if !s.writable {
+		return errors.New("subscription is read-only or closed")
+	}
+	return s.store.Update(ctx, oauthNamespace, s.name, update)
+}
+
 func (s *Subscription) Save(data []byte) error {
-	if s.lock == nil {
-		return errors.New("subscription is read-only or closed")
-	}
-	return s.store.Save(data)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.UpdateContext(ctx, func([]byte) ([]byte, error) { return data, nil })
 }
-func (s *Subscription) Delete() error {
-	if s.lock == nil {
-		return errors.New("subscription is read-only or closed")
-	}
-	return s.store.Delete()
-}
+
+func (s *Subscription) Delete() error { return s.Save(nil) }
+
 func (s *Subscription) Close() error {
-	if s.lock == nil {
-		return nil
-	}
-	err := syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
-	closeErr := s.lock.Close()
-	s.lock = nil
-	if err != nil {
-		return err
-	}
-	return closeErr
+	s.writable = false
+	return nil
 }

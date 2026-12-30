@@ -14,67 +14,43 @@ import (
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
-func TestAcquireAllRollsBackOnBusy(t *testing.T) {
-	t.Setenv("MAG_HOME", t.TempDir())
-	m, err := subscription.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := m.Acquire("b", "chatgpt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if _, err := m.Start(context.Background(), &config.Config{Subscriptions: map[string]config.Subscription{"a": {Provider: "chatgpt"}, "b": {Provider: "chatgpt"}}}); !errors.Is(err, subscription.ErrBusy) {
-		t.Fatalf("AcquireAll: %v", err)
-	}
-	a, err := m.Acquire("a", "chatgpt")
-	if err != nil {
-		t.Fatalf("lock was not rolled back: %v", err)
-	}
-	a.Close()
-}
-
-func TestCredentialCompatibilityAndBusyRead(t *testing.T) {
+func TestCredentialsAcrossManagers(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("MAG_HOME", root)
-	t.Setenv("MAG_CREDENTIAL_STORE", "file")
-	if err := os.MkdirAll(filepath.Join(root, "profiles"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "profiles", "main.json"), []byte("invalid legacy metadata"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	m, err := subscription.Open()
+	first, err := subscription.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := m.Acquire("main", "chatgpt")
+	defer first.Close()
+	second, err := subscription.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Save([]byte("synthetic credential")); err != nil {
-		t.Fatal(err)
-	}
-	r, err := m.Read("main", "chatgpt")
+	defer second.Close()
+	writer, err := first.Acquire("main", "chatgpt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := r.Load()
-	if err != nil || string(b) != "synthetic credential" {
-		t.Fatalf("read: %q %v", b, err)
+	defer writer.Close()
+	reader, err := second.Read("main", "chatgpt")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err = r.Save([]byte("overwrite")); err == nil {
+	if err := writer.Save([]byte("synthetic credential")); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := reader.Load()
+	if err != nil || string(raw) != "synthetic credential" {
+		t.Fatalf("read: %q, %v", raw, err)
+	}
+	if err := reader.Save([]byte("overwrite")); err == nil {
 		t.Fatal("read-only save succeeded")
 	}
-	if err = m.Delete("main"); !errors.Is(err, subscription.ErrBusy) {
-		t.Fatalf("delete while busy: %v", err)
-	}
-	if err = s.Close(); err != nil {
+	if err := second.Delete("main"); err != nil {
 		t.Fatal(err)
 	}
-	if err = m.Delete("main"); err != nil {
-		t.Fatal(err)
+	if _, err := writer.Load(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replica still sees deleted credential: %v", err)
 	}
 }
 

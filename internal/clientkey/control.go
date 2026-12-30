@@ -75,6 +75,9 @@ func checkControlDir(dir string) error {
 // StartControl starts the local metadata endpoint. Holding the stable lock
 // allows only one server to remove a stale socket or publish a listener.
 func (r Registry) StartControl(revoke func(string) error) (*ControlServer, error) {
+	if r.postgres() {
+		return nil, errors.New("local key control is only available with SQLite")
+	}
 	dir, path, err := r.controlPath()
 	if err != nil {
 		return nil, err
@@ -198,6 +201,9 @@ func (r Registry) RevokeManaged(id string) error {
 	if !validControlID(id) {
 		return errors.New("invalid key ID")
 	}
+	if r.postgres() {
+		return r.Revoke(id)
+	}
 	if err := os.MkdirAll(r.root, 0700); err != nil {
 		return err
 	}
@@ -233,6 +239,9 @@ func (r Registry) RevokeManaged(id string) error {
 // ListLive reports handled only when the running service returned a valid
 // reply. A service-side registry failure is authoritative and returns an error.
 func (r Registry) ListLive() (keys []Key, handled bool, err error) {
+	if r.postgres() {
+		return nil, false, nil
+	}
 	dir, path, err := r.controlPath()
 	if err != nil || checkControlDir(dir) != nil {
 		return nil, false, nil

@@ -38,10 +38,15 @@ func (c *Client) Status(ctx context.Context) (provider.Status, error) {
 	return status, err
 }
 
-// ReadStatus reads persisted authorization without updating it. Use this
-// while another process owns the right to refresh the profile.
+// ReadStatus reads persisted authorization without updating it.
 func (c *Client) ReadStatus(ctx context.Context) (provider.Status, error) {
-	raw, err := c.store.Load()
+	var raw []byte
+	var err error
+	if store, ok := c.store.(provider.SharedStore); ok {
+		raw, err = store.LoadContext(ctx)
+	} else {
+		raw, err = c.store.Load()
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return provider.Status{}, errors.New("profile has no ChatGPT credentials; use mag auth")
 	}

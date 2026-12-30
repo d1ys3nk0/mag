@@ -31,10 +31,14 @@ type Router struct {
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
-	return &Router{cfg: cfg, reg: reg, bindings: affinity.New(reg.Root), next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}, rejectionCounts: map[rejectionKey]uint64{}, reassignmentCounts: map[reassignmentKey]uint64{}}
+	bindings := affinity.New(reg.Root)
+	if reg.Store != nil {
+		bindings = affinity.FromStore(reg.Store)
+	}
+	return &Router{cfg: cfg, reg: reg, bindings: bindings, next: balancer.New(), health: map[string]time.Time{}, quota: map[string]quotaObservation{}, rejectionCounts: map[rejectionKey]uint64{}, reassignmentCounts: map[reassignmentKey]uint64{}}
 }
 
-// Revoke permanently excludes a subscription until the server restarts.
+// Revoke records a rejected subscription. Database-backed clients can recover after a new login.
 func (r *Router) Revoke(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -123,12 +127,37 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			}
 		}
 	}
-	if thread == "" && session == "" {
-		key := AuthenticatedKey(ctx)
-		if path == "/v1/models" || key.ID == "" {
-			s, _, code := r.pick(ctx, group, g, path, h)
-			return s, code
+	key := AuthenticatedKey(ctx)
+	if path == "/v1/models" || (thread == "" && session == "" && key.ID == "") {
+		selected, _, code := r.pick(ctx, group, g, path, h, func(name string) (routeMember, bool) {
+			return r.inspectMember(ctx, name, g, path, false), true
+		})
+		return selected, code
+	}
+
+	// Resolve affinity atomically. If the callback needs to inspect a member,
+	// release the transaction first: quota and OAuth access state themselves.
+	members := make(map[string]routeMember, len(g.Subscriptions))
+	for ctx.Err() == nil {
+		missing := ""
+		selected, status := r.selectWithAffinity(ctx, group, g, path, thread, session, h, func(name string) (routeMember, bool) {
+			member, found := members[name]
+			if !found {
+				missing = name
+			}
+			return member, found
+		})
+		if missing == "" {
+			return selected, status
 		}
+		members[missing] = r.inspectMember(ctx, missing, g, path, true)
+	}
+	return nil, http.StatusServiceUnavailable
+}
+
+func (r *Router) selectWithAffinity(ctx context.Context, group string, g config.Group, path, thread, session string, h http.Header, lookup func(string) (routeMember, bool)) (proxy.Source, int) {
+	key := AuthenticatedKey(ctx)
+	if thread == "" && session == "" {
 		var rejectedBinding *affinity.Binding
 		var previous *affinity.Binding
 		var selected proxy.Source
@@ -143,7 +172,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 					status = http.StatusBadRequest
 					return affinity.Binding{}, errors.New("conflicting account")
 				}
-				selected, status = r.bound(ctx, group, g, *existing)
+				selected, status = r.bound(group, g, *existing, lookup)
 				if status == http.StatusTooManyRequests {
 					r.rejectionCounts[rejectionKey{group, existing.Subscription, "policy"}]++
 				}
@@ -162,7 +191,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 				}
 			}
 			var b affinity.Binding
-			selected, b, status = r.pick(ctx, group, g, path, h)
+			selected, b, status = r.pick(ctx, group, g, path, h, lookup)
 			if status != 0 {
 				return affinity.Binding{}, errors.New("subscription unavailable")
 			}
@@ -197,7 +226,7 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 				status = http.StatusBadRequest
 				return affinity.Binding{}, errors.New("conflicting account")
 			}
-			selected, status = r.bound(ctx, group, g, *existing)
+			selected, status = r.bound(group, g, *existing, lookup)
 			if status == http.StatusTooManyRequests {
 				r.rejectionCounts[rejectionKey{group, existing.Subscription, "policy"}]++
 			}
@@ -207,13 +236,12 @@ func (r *Router) selectSource(ctx context.Context, group string, g config.Group,
 			return *existing, nil
 		}
 		var b affinity.Binding
-		selected, b, status = r.pick(ctx, group, g, path, h)
+		selected, b, status = r.pick(ctx, group, g, path, h, lookup)
 		if status != 0 {
 			return affinity.Binding{}, errors.New("subscription unavailable")
 		}
 		return b, nil
 	}
-	key := AuthenticatedKey(ctx)
 	var err error
 	switch {
 	case key.Service && key.LegacyGroup != "":
@@ -258,54 +286,83 @@ func (r *Router) lockSelection(ctx context.Context) bool {
 	}
 }
 
-func (r *Router) pick(ctx context.Context, group string, g config.Group, path string, h http.Header) (proxy.Source, affinity.Binding, int) {
+type routeMember struct {
+	account string
+	quota   int
+}
+
+func (r *Router) inspectMember(ctx context.Context, name string, g config.Group, path string, allowExisting bool) routeMember {
+	s := r.reg.Subscriptions[name]
+	if s == nil || s.Client == nil || !r.available(ctx, name, s.Client) {
+		return routeMember{}
+	}
+	var member routeMember
+	if path != "/v1/models" {
+		member.quota = r.quotaLevel(ctx, name, s.Client, g)
+		if member.quota >= 2 || (member.quota == 1 && !allowExisting) {
+			return member
+		}
+	}
+	headers, _, err := r.authorize(ctx, s.Client)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.markFailure(name, err)
+		}
+		return member
+	}
+	member.account = headers.Get("Chatgpt-Account-Id")
+	return member
+}
+
+func (r *Router) pick(ctx context.Context, group string, g config.Group, path string, h http.Header, lookup func(string) (routeMember, bool)) (proxy.Source, affinity.Binding, int) {
 	start := 0
 	if path != "/v1/models" {
 		start = r.next.Start(group, len(g.Subscriptions))
 	}
-	quotaBlocked := false
+	var quotaBlocked []string
+	complete := true
+	defer func() {
+		if complete {
+			for _, name := range quotaBlocked {
+				r.rejectionCounts[rejectionKey{group, name, "policy"}]++
+			}
+		}
+	}()
 	for n := 0; n < len(g.Subscriptions); n++ {
 		if ctx.Err() != nil {
 			return nil, affinity.Binding{}, http.StatusServiceUnavailable
 		}
 		index := (start + n) % len(g.Subscriptions)
 		name := g.Subscriptions[index]
-		s := r.reg.Subscriptions[name]
-		if s == nil || s.Client == nil || !r.available(ctx, name, s.Client) {
+		member, found := lookup(name)
+		if !found {
+			complete = false
+			return nil, affinity.Binding{}, http.StatusServiceUnavailable
+		}
+		if member.quota >= 1 {
+			quotaBlocked = append(quotaBlocked, name)
 			continue
 		}
-		if path != "/v1/models" && r.quotaLevel(ctx, name, s.Client, g) >= 1 {
-			quotaBlocked = true
-			r.rejectionCounts[rejectionKey{group, name, "policy"}]++
-			continue
-		}
-		headers, _, err := r.authorize(ctx, s.Client)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, affinity.Binding{}, http.StatusServiceUnavailable
-			}
-			r.markFailure(name, err)
-			continue
-		}
-		account := headers.Get("Chatgpt-Account-Id")
+		account := member.account
 		if account == "" {
 			continue
 		}
+
 		if values := h.Values("Chatgpt-Account-Id"); len(values) > 0 && (len(values) != 1 || values[0] != account) {
 			return nil, affinity.Binding{}, http.StatusBadRequest
 		}
 		if path != "/v1/models" {
 			r.next.Selected(group, index, len(g.Subscriptions))
 		}
-		return &source{Client: s.Client, router: r, name: name, group: g, groupName: group}, affinity.Binding{Subscription: name, Account: account}, 0
+		return &source{Client: r.reg.Subscriptions[name].Client, router: r, name: name, group: g, groupName: group, account: account}, affinity.Binding{Subscription: name, Account: account}, 0
 	}
-	if quotaBlocked {
+	if len(quotaBlocked) > 0 {
 		return nil, affinity.Binding{}, http.StatusTooManyRequests
 	}
 	return nil, affinity.Binding{}, http.StatusServiceUnavailable
 }
 
-func (r *Router) bound(ctx context.Context, group string, g config.Group, b affinity.Binding) (proxy.Source, int) {
+func (r *Router) bound(group string, g config.Group, b affinity.Binding, lookup func(string) (routeMember, bool)) (proxy.Source, int) {
 	present := false
 	for _, name := range g.Subscriptions {
 		if name == b.Subscription {
@@ -320,23 +377,20 @@ func (r *Router) bound(ctx context.Context, group string, g config.Group, b affi
 	if s == nil || s.Client == nil {
 		return nil, http.StatusConflict
 	}
-	if !r.available(ctx, b.Subscription, s.Client) {
+	member, found := lookup(b.Subscription)
+	if !found {
 		return nil, http.StatusServiceUnavailable
 	}
-	if r.quotaLevel(ctx, b.Subscription, s.Client, g) >= 2 {
+	if member.quota >= 2 {
 		return nil, http.StatusTooManyRequests
 	}
-	h, _, err := r.authorize(ctx, s.Client)
-	if err != nil {
-		if ctx.Err() == nil {
-			r.markFailure(b.Subscription, err)
-		}
+	if member.account == "" {
 		return nil, http.StatusServiceUnavailable
 	}
-	if h.Get("Chatgpt-Account-Id") != b.Account {
+	if member.account != b.Account {
 		return nil, http.StatusConflict
 	}
-	return &source{Client: s.Client, router: r, name: b.Subscription, group: g, groupName: group}, 0
+	return &source{Client: s.Client, router: r, name: b.Subscription, group: g, groupName: group, account: b.Account}, 0
 }
 func (r *Router) available(ctx context.Context, name string, c provider.Client) bool {
 	until, unhealthy := r.health[name]
@@ -359,7 +413,7 @@ func (r *Router) available(ctx context.Context, name string, c provider.Client) 
 var permanentlyUnavailable = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func (r *Router) markFailure(name string, err error) {
-	if errors.Is(err, provider.ErrReauthenticate) {
+	if r.reg.Store == nil && errors.Is(err, provider.ErrReauthenticate) {
 		r.health[name] = permanentlyUnavailable
 		return
 	}
@@ -376,6 +430,7 @@ type source struct {
 	provider.Client
 	router           *Router
 	name             string
+	account          string
 	key              string
 	keyGroup         string
 	binding          affinity.Binding
@@ -387,6 +442,9 @@ type source struct {
 
 func (s *source) Authorization(ctx context.Context) (http.Header, uint64, error) {
 	h, g, err := s.router.authorize(ctx, s.Client)
+	if err == nil && h.Get("Chatgpt-Account-Id") != s.account {
+		return nil, 0, errors.New("ChatGPT account changed after affinity selection")
+	}
 	if err != nil && ctx.Err() == nil {
 		s.router.mu.Lock()
 		if ctx.Err() == nil {
@@ -427,7 +485,7 @@ func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Cl
 	observation := r.quota[name]
 	storageCtx, storageCancel := context.WithTimeout(ctx, time.Second)
 	defer storageCancel()
-	persisted, persistErr := r.bindings.Quota(storageCtx, name, func(old *affinity.QuotaRejection) (*affinity.QuotaRejection, error) { return old, nil })
+	persisted, persistErr := r.bindings.ReadQuota(storageCtx, name)
 	if persistErr != nil {
 		return 2
 	}

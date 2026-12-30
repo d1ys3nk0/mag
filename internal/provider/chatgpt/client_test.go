@@ -2,6 +2,7 @@ package chatgpt
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 type memoryStore struct {
@@ -114,6 +117,126 @@ func TestConcurrentRefreshAndRestart(t *testing.T) {
 	headers, _, err := New(store).Authorization(t.Context())
 	if err != nil || headers.Get("Authorization") != "Bearer "+next {
 		t.Errorf("restart failed: %v", err)
+	}
+}
+
+type databaseStore struct {
+	db           *state.Store
+	key          string
+	beforeUpdate func(context.Context) error
+}
+
+func (s databaseStore) Load() ([]byte, error) {
+	return s.LoadContext(context.Background())
+}
+
+func (s databaseStore) LoadContext(ctx context.Context) ([]byte, error) {
+	raw, err := s.db.Get(ctx, "oauth", s.key)
+	if err == nil && raw == nil {
+		return nil, os.ErrNotExist
+	}
+	return raw, err
+}
+
+func (s databaseStore) Save(raw []byte) error {
+	return s.UpdateContext(context.Background(), func([]byte) ([]byte, error) { return raw, nil })
+}
+
+func (s databaseStore) UpdateContext(ctx context.Context, update func([]byte) ([]byte, error)) error {
+	if s.beforeUpdate != nil {
+		if err := s.beforeUpdate(ctx); err != nil {
+			return err
+		}
+	}
+	return s.db.Update(ctx, "oauth", s.key, update)
+}
+
+func TestCompetingReplicasRefreshOnce(t *testing.T) {
+	for _, backend := range []string{"SQLite", "PostgreSQL"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "PostgreSQL" {
+				dsn = os.Getenv("MAG_TEST_DATABASE_URL")
+				if dsn == "" {
+					t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+				}
+			}
+			t.Setenv("MAG_DATABASE_URL", dsn)
+			root, key := t.TempDir(), "refresh-test-"+rand.Text()
+			stores := make([]databaseStore, 2)
+			for i := range stores {
+				db, err := state.Open(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stores[i] = databaseStore{db: db, key: key}
+				t.Cleanup(func() { _ = db.Close() })
+			}
+			t.Cleanup(func() { _ = stores[0].Save(nil) })
+			old := time.Now().Add(20 * time.Minute)
+			if err := stores[0].Save(fixtureStored(old)); err != nil {
+				t.Fatal(err)
+			}
+			next := fixtureJWT(time.Now().Add(time.Hour))
+			var refreshes atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if refreshes.Add(1) != 1 {
+					t.Error("second token exchange after a concurrent rotation")
+					http.Error(w, `{"error":"invalid_grant"}`, 400)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_token": next, "refresh_token": "synthetic-rotated"})
+			}))
+			defer upstream.Close()
+			clients := make([]*Client, len(stores))
+			var waiting atomic.Int32
+			bothRead := make(chan struct{})
+			for i, store := range stores {
+				store.beforeUpdate = func(ctx context.Context) error {
+					if waiting.Add(1) == int32(len(stores)) {
+						close(bothRead)
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-bothRead:
+						return nil
+					}
+				}
+				client := New(store)
+				client.tokenURL = upstream.URL
+				_, generation, err := client.Authorization(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				client.Invalidate(generation)
+				clients[i] = client
+			}
+			var workers sync.WaitGroup
+			start := make(chan struct{})
+			for _, client := range clients {
+				workers.Go(func() {
+					<-start
+					headers, _, err := client.Authorization(t.Context())
+					if err != nil || headers.Get("Authorization") != "Bearer "+next {
+						t.Errorf("replica did not use the committed token: %v", err)
+					}
+				})
+			}
+			close(start)
+			workers.Wait()
+			if refreshes.Load() != 1 {
+				t.Fatalf("got %d token exchanges, want one", refreshes.Load())
+			}
+			if err := stores[0].Save(nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, client := range clients {
+				if _, _, err := client.Authorization(t.Context()); err == nil {
+					t.Error("replica continued using cached authorization after logout")
+				}
+			}
+		})
 	}
 }
 

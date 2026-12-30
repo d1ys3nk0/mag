@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -135,10 +133,7 @@ func TestScopedKeysBeforeProviderAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("GET", "/personal/v1/models", personalSecret, 401)
-	if err := os.Remove(filepath.Join(root, "client-keys.json")); err != nil {
-		t.Fatal(err)
-	}
-	check("GET", "/personal/v1/models", personalSecret, 401)
+
 }
 
 func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T) {

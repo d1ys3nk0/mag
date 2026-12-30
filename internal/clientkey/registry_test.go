@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/clientkey"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 func TestAuthorizationReadsPublishedState(t *testing.T) {
@@ -45,57 +47,71 @@ func TestAuthorizationReadsPublishedState(t *testing.T) {
 	expect(reader, personalSecret, "employees", personal.ID, false)
 	expect(clientkey.Open(root), personalSecret, "personal", personal.ID, false)
 
-	path := filepath.Join(root, "client-keys.json")
-	raw, err := os.ReadFile(path)
-	if err != nil || bytes.Contains(raw, []byte(personalSecret)) {
+	db, err := state.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	raw, err := db.Get(ctx, "client-keys", "grants")
+	if err != nil || len(raw) == 0 || bytes.Contains(raw, []byte(personalSecret)) {
 		t.Fatalf("failed to read registry or found a plaintext secret: %v", err)
 	}
-	if err := os.Chmod(path, 0644); err != nil {
-		t.Fatal(err)
-	}
-	expect(reader, personalSecret, "personal", "", true)
-	if err := os.Chmod(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, append(raw, []byte("damaged text")...), 0600); err != nil {
+	if err := db.Update(ctx, "client-keys", "grants", func(data []byte) ([]byte, error) {
+		return append(data, []byte("damaged text")...), nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	expect(reader, personalSecret, "personal", "", true)
 	if _, _, err := writer.Create("New", []string{"employees"}); err == nil {
 		t.Fatal("creation overwrote unreadable state")
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	expect(reader, personalSecret, "personal", "", false)
 }
 
-func TestBootstrapUnderTraversalOnlyAncestor(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses directory read permissions")
+func TestGrantsAcrossPostgresReplicas(t *testing.T) {
+	dsn := os.Getenv("MAG_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
 	}
-	parent := t.TempDir()
-	root := filepath.Join(parent, "state")
-	if err := os.Mkdir(root, 0700); err != nil {
-		t.Fatal(err)
+	t.Setenv("MAG_DATABASE_URL", dsn)
+	replicas := make([]clientkey.Registry, 2)
+	for i := range replicas {
+		root := filepath.Join(t.TempDir(), "no-local-storage")
+		db, err := state.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		replicas[i] = clientkey.FromStore(root, db)
+		if _, err := os.Stat(root); !os.IsNotExist(err) {
+			t.Fatalf("unexpected local state directory: %v", err)
+		}
 	}
-	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
-	registry := clientkey.Open(root)
-	if err := os.Chmod(parent, 0300); err != nil {
-		t.Fatal(err)
+	first, second := replicas[0], replicas[1]
+	var workers sync.WaitGroup
+	const count = 16
+	keys := make([]clientkey.Key, count)
+	tokens := make([]string, count)
+	for i := range count {
+		workers.Go(func() {
+			var err error
+			keys[i], tokens[i], err = replicas[i%2].Create("Concurrent grant", []string{"shared-test"})
+			if err != nil {
+				t.Error(err)
+			}
+		})
 	}
-	if _, _, err := registry.Create("Service", []string{"employees"}); err == nil {
-		t.Fatal("creation acknowledged a writable directory edge that could not be synced")
-	}
-	if err := os.Chmod(parent, 0100); err != nil {
-		t.Fatal(err)
-	}
-	key, secret, err := registry.Create("Service", []string{"employees"})
-	if err != nil {
-		t.Fatalf("bootstrap in established state below a non-writable ancestor: %v", err)
-	}
-	if id, err := registry.Authorize(secret, "employees"); id != key.ID || err != nil {
-		t.Fatal("issued key was not persisted")
+	workers.Wait()
+	for i, key := range keys {
+		if id, err := second.Authorize(tokens[i], "shared-test"); err != nil || id == "" || id != key.ID {
+			t.Fatalf("committed grant missing from second replica: %q, %v", id, err)
+		}
+		if err := first.RevokeManaged(key.ID); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := second.Authorize(tokens[i], "shared-test"); err != nil || id != "" {
+			t.Fatalf("second replica admitted revoked grant: %q, %v", id, err)
+		}
 	}
 }
 

@@ -6,11 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +17,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/state"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
@@ -511,26 +509,26 @@ func TestQueuedSelectionReturnsWhileEarlierSelectionIsHeld(t *testing.T) {
 	}
 }
 
-func TestSelectionDoesNotWaitForHeldAffinityFileAfterCancellation(t *testing.T) {
+func TestSelectionDoesNotWaitForHeldDatabaseConnectionAfterCancellation(t *testing.T) {
 	c := &cancellationClient{fake: fake{"a"}, entered: make(chan struct{}, 1)}
 	cfg := &config.Config{Groups: map[string]config.Group{"default": {Subscriptions: []string{"a"}}}}
-	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
+	root := t.TempDir()
+	db, err := state.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	reg := &subscription.Registry{Root: root, Store: db, Subscriptions: map[string]*subscription.Subscription{"a": {Client: c}}}
 	route, _ := router.New(cfg, reg).Resolve("POST", "/default/v1/responses")
 	if _, code := route.Select(context.Background(), http.Header{"Thread-Id": {"seed"}}); code != 0 {
 		t.Fatal(code)
 	}
-	locks, err := filepath.Glob(filepath.Join(reg.Root, "affinity", "group-*.lock"))
-	if err != nil || len(locks) != 1 {
-		t.Fatal("expected one persisted affinity lock")
-	}
-	lock, err := os.OpenFile(locks[0], os.O_RDWR, 0600)
+	held, err := db.DB.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		t.Fatal(err)
-	}
+	defer held.Close()
+
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	finished := make(chan int, 1)
@@ -541,7 +539,7 @@ func TestSelectionDoesNotWaitForHeldAffinityFileAfterCancellation(t *testing.T) 
 			t.Fatal(code)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("canceled selection waited for the external affinity lock")
+		t.Fatal("canceled selection waited for the database connection")
 	}
 	select {
 	case <-c.entered:

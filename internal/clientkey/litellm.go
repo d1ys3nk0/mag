@@ -35,16 +35,18 @@ func (r Registry) ImportLiteLLM(input LiteLLMExport, grant Grant) (int, error) {
 		!validKey(grant.key("LiteLLM key", "imported-owner").withID("imported-key")) {
 		return 0, errors.New("import requires an instance, keys and valid MAG grant scopes")
 	}
-	if err := os.MkdirAll(r.root, 0700); err != nil {
-		return 0, err
+	if !r.postgres() {
+		if err := os.MkdirAll(r.root, 0700); err != nil {
+			return 0, err
+		}
+		lock, err := r.acquireControlLock()
+		if err != nil {
+			return 0, fmt.Errorf("LiteLLM import requires exclusive access to MAG state: %w", err)
+		}
+		defer lock.Close()
 	}
-	lock, err := r.acquireControlLock()
-	if err != nil {
-		return 0, fmt.Errorf("LiteLLM import requires exclusive access to MAG state: %w", err)
-	}
-	defer lock.Close()
 	inserted := 0
-	err = r.update(func(records []record) ([]record, error) {
+	err := r.update(func(records []record) ([]record, error) {
 		hashes := make(map[string]int, len(records))
 		owners := make(map[string]string)
 		for index, existing := range records {

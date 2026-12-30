@@ -17,6 +17,14 @@ type Store interface {
 	Save([]byte) error
 }
 
+// SharedStore serializes credential changes across service replicas. A nil
+// record indicates missing credentials, and returning nil deletes the record.
+type SharedStore interface {
+	Store
+	LoadContext(context.Context) ([]byte, error)
+	UpdateContext(context.Context, func([]byte) ([]byte, error)) error
+}
+
 // Client supplies routing and identity without access to inference payloads.
 type Client interface {
 	Login(ctx context.Context, method, file string) error

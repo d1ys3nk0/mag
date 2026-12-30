@@ -4,6 +4,7 @@ package chatgpt
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ type credentials struct {
 	AccountID    string `json:"account_id"`
 	AccountEmail string `json:"account_email,omitempty"`
 	Revoked      bool   `json:"revoked,omitempty"`
+	Revision     string `json:"revision,omitempty"`
 }
 
 type tokenClaims struct {
@@ -53,8 +55,7 @@ type Client struct {
 	tokenURL string
 	usageURL string
 
-	// All mutable credential state is guarded by gate. The CLI separately
-	// holds exclusive write authority for the profile across processes.
+	// All process-local credential state is guarded by gate.
 	gate         chan struct{}
 	current      *credentials
 	pending      *credentials
@@ -146,6 +147,9 @@ func (c *Client) authorize(ctx context.Context) (credentials, uint64, error) {
 }
 
 func (c *Client) ensureCurrent(ctx context.Context, proactive bool) error {
+	if store, ok := c.store.(provider.SharedStore); ok {
+		return c.ensureShared(ctx, store, proactive)
+	}
 	if c.current == nil {
 		raw, err := c.store.Load()
 		if errors.Is(err, os.ErrNotExist) {
@@ -219,6 +223,7 @@ func (c *Client) ensureCurrent(ctx context.Context, proactive bool) error {
 
 // publish persists a rotation before exposing the new token to callers.
 func (c *Client) publish(next credentials) error {
+	next.Revision = cryptorand.Text()
 	raw, err := json.Marshal(next)
 	if err != nil {
 		return err
