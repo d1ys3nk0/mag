@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"golang.org/x/sys/unix"
@@ -32,90 +33,125 @@ type Key struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Groups      []string `json:"groups"`
+	Models      []string `json:"models"`
+	Services    []string `json:"services"`
 	OwnerID     string   `json:"owner_id,omitempty"`
 	Service     bool     `json:"service,omitempty"`
 	LegacyGroup string   `json:"legacy_group,omitempty"`
 }
 
+// Grant scopes a credential independently of the owner's other credentials.
+type Grant struct {
+	Groups   []string
+	Models   []string
+	Services []string
+}
+
+func (g Grant) key(name, owner string) Key {
+	groups := slices.Clone(g.Groups)
+	slices.Sort(groups)
+	return Key{Name: strings.TrimSpace(name), OwnerID: owner, Groups: groups,
+		Models: slices.Clone(g.Models), Services: slices.Clone(g.Services)}
+}
+
 type record struct {
 	Key
-	Hash string `json:"sha256"`
+	Hash            string     `json:"sha256"`
+	LiteLLMInstance string     `json:"litellm_instance,omitempty"`
+	VerifiedUserID  string     `json:"verified_user_id,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	Blocked         bool       `json:"blocked,omitempty"`
+	Revoked         bool       `json:"revoked,omitempty"`
+}
+
+func (r record) active(now time.Time) bool {
+	return !r.Revoked && !r.Blocked && (r.ExpiresAt == nil || r.ExpiresAt.After(now))
 }
 
 func (r Registry) Create(name string, groups []string) (Key, string, error) {
-	return r.create(name, groups, false, "")
+	return r.CreateScoped(name, Grant{Groups: groups}, false, "")
 }
 
 func (r Registry) CreateService(name string, groups []string, legacyGroup string) (Key, string, error) {
-	return r.create(name, groups, true, legacyGroup)
+	return r.CreateScoped(name, Grant{Groups: groups}, true, legacyGroup)
 }
 
-func (r Registry) create(name string, groups []string, service bool, legacyGroup string) (Key, string, error) {
-	groups = slices.Clone(groups)
-	slices.Sort(groups)
-	key := Key{Name: strings.TrimSpace(name), Groups: groups, OwnerID: rand.Text(), Service: service, LegacyGroup: legacyGroup}
-	return r.issue(func(records []record) (Key, error) {
+// CreateScoped creates a new owner and issues its first credential.
+func (r Registry) CreateScoped(name string, grant Grant, service bool, legacyGroup string) (Key, string, error) {
+	key := grant.key(name, rand.Text())
+	key.Service, key.LegacyGroup = service, legacyGroup
+	return r.issue(func(records []record) (record, error) {
 		for _, existing := range records {
-			if legacyGroup != "" && existing.LegacyGroup == legacyGroup {
-				return Key{}, errors.New("legacy group already has a service owner")
+			if legacyGroup != "" && existing.LegacyGroup == legacyGroup && existing.active(time.Now()) {
+				return record{}, errors.New("legacy group already has a service owner")
 			}
 		}
-		return key, nil
+		return record{Key: key}, nil
+	})
+}
+
+// IssueOwned gives a personal owner another independently scoped credential.
+func (r Registry) IssueOwned(owner, name string, grant Grant) (Key, string, error) {
+	return r.issue(func(records []record) (record, error) {
+		if !personalOwner(records, owner) {
+			return record{}, errors.New("no personal owner with that ID")
+		}
+		return record{Key: grant.key(name, owner)}, nil
+	})
+}
+
+func personalOwner(records []record, owner string) bool {
+	return owner != "" && slices.ContainsFunc(records, func(rec record) bool {
+		return rec.OwnerID == owner && !rec.Service
 	})
 }
 
 // Replace issues a second credential for the same owner and scopes. Revoke
 // the previous credential through RevokeManaged after switching the client.
 func (r Registry) Replace(id string) (Key, string, error) {
-	return r.issue(func(records []record) (Key, error) {
+	return r.issue(func(records []record) (record, error) {
 		for _, old := range records {
-			if old.ID == id {
+			if old.ID == id && old.active(time.Now()) {
 				if old.OwnerID == "" {
-					return Key{}, errors.New("legacy key has no owner; issue a new key and revoke the legacy key")
+					return record{}, errors.New("legacy key has no owner; issue a new key and revoke the legacy key")
 				}
-				return old.Key, nil
+				return record{Key: old.Key, ExpiresAt: old.ExpiresAt}, nil
 			}
 		}
-		return Key{}, errors.New("no active key with that ID")
+		return record{}, errors.New("no active key with that ID")
 	})
 }
 
-func (r Registry) issue(claim func([]record) (Key, error)) (Key, string, error) {
+func (r Registry) issue(claim func([]record) (record, error)) (Key, string, error) {
 	if err := os.MkdirAll(r.root, 0700); err != nil {
 		return Key{}, "", err
 	}
-	var key Key
+	var issued record
 	var secret string
 	err := r.update(func(records []record) ([]record, error) {
 		var err error
-		key, err = claim(records)
+		issued, err = claim(records)
 		if err != nil {
 			return nil, err
 		}
-		key.ID = rand.Text()
-		if !validKey(key) {
-			return nil, errors.New("key requires a valid name, unique group scopes and one scope for legacy service routing")
+		issued.ID = rand.Text()
+		if !validKey(issued.Key) {
+			return nil, errors.New("key requires a valid name, unique scopes and one group for legacy service routing")
 		}
-		if len(records) == 0 {
-			if err := r.syncStatePath(); err != nil {
-				return nil, err
-			}
-		}
-		for _, existing := range records {
-			if existing.ID == key.ID {
-				return nil, errors.New("duplicate key ID; retry creation")
-			}
+		if slices.ContainsFunc(records, func(existing record) bool { return existing.ID == issued.ID }) {
+			return nil, errors.New("duplicate key ID; retry creation")
 		}
 		var entropy [32]byte
 		rand.Read(entropy[:])
-		secret = "mag_" + key.ID + "." + hex.EncodeToString(entropy[:])
+		secret = "mag_" + issued.ID + "." + hex.EncodeToString(entropy[:])
 		hash := sha256.Sum256([]byte(secret))
-		return append(records, record{Key: key, Hash: hex.EncodeToString(hash[:])}), nil
+		issued.Hash = hex.EncodeToString(hash[:])
+		return append(records, issued), nil
 	})
 	if err != nil {
 		return Key{}, "", err
 	}
-	return key, secret, nil
+	return issued.Key, secret, nil
 }
 
 func (r Registry) List() ([]Key, error) {
@@ -124,8 +160,11 @@ func (r Registry) List() ([]Key, error) {
 		return nil, err
 	}
 	keys := make([]Key, 0, len(records))
+	now := time.Now()
 	for _, record := range records {
-		keys = append(keys, record.Key)
+		if record.active(now) {
+			keys = append(keys, record.Key)
+		}
 	}
 	return keys, nil
 }
@@ -134,7 +173,8 @@ func (r Registry) Revoke(id string) error {
 	return r.update(func(records []record) ([]record, error) {
 		for i, record := range records {
 			if record.ID == id {
-				return slices.Delete(records, i, i+1), nil
+				records[i].Revoked = true
+				break
 			}
 		}
 		return records, nil
@@ -148,18 +188,19 @@ func (r Registry) Authorize(secret, group string) (string, error) {
 
 // Authenticate admits a credential using the latest published grant.
 func (r Registry) Authenticate(secret, group string) (Key, error) {
-	prefix, _, ok := strings.Cut(secret, ".")
-	if !ok || !strings.HasPrefix(prefix, "mag_") {
+	if secret == "" {
 		return Key{}, nil
 	}
+	prefix, _, _ := strings.Cut(secret, ".")
 	records, err := r.load()
 	if err != nil {
 		return Key{}, err
 	}
 	hash := sha256.Sum256([]byte(secret))
 	encoded := []byte(hex.EncodeToString(hash[:]))
+	now := time.Now()
 	for _, record := range records {
-		if record.ID == strings.TrimPrefix(prefix, "mag_") &&
+		if record.active(now) && (record.LiteLLMInstance != "" || prefix == "mag_"+record.ID) &&
 			subtle.ConstantTimeCompare([]byte(record.Hash), encoded) == 1 &&
 			slices.Contains(record.Groups, group) {
 			return record.Key, nil
@@ -178,12 +219,16 @@ func validKey(key Key) bool {
 	if key.LegacyGroup != "" && (!key.Service || len(key.Groups) != 1 || strings.ContainsFunc(key.LegacyGroup, unicode.IsControl)) {
 		return false
 	}
-	seen := make(map[string]bool, len(key.Groups))
-	for _, group := range key.Groups {
-		if group == "" || seen[group] {
+	return validScopes(key.Groups) && validScopes(key.Models) && validScopes(key.Services)
+}
+
+func validScopes(scopes []string) bool {
+	seen := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		if strings.TrimSpace(scope) != scope || scope == "" || strings.ContainsFunc(scope, unicode.IsControl) || seen[scope] {
 			return false
 		}
-		seen[group] = true
+		seen[scope] = true
 	}
 	return true
 }
@@ -217,12 +262,16 @@ func (r Registry) load() ([]record, error) {
 		return nil, invalid
 	}
 	seen := make(map[string]bool, len(records))
-	for _, rec := range records {
+	hashes := make(map[string]bool, len(records))
+	for i := range records {
+		rec := &records[i]
 		decoded, err := hex.DecodeString(rec.Hash)
-		if !validKey(rec.Key) || seen[rec.ID] || err != nil || len(decoded) != sha256.Size {
+		rec.Hash = strings.ToLower(rec.Hash)
+		if !validKey(rec.Key) || seen[rec.ID] || hashes[rec.Hash] || err != nil || len(decoded) != sha256.Size {
 			return nil, invalid
 		}
 		seen[rec.ID] = true
+		hashes[rec.Hash] = true
 	}
 	return records, nil
 }
@@ -240,6 +289,11 @@ func (r Registry) update(change func([]record) ([]record, error)) error {
 	records, err := r.load()
 	if err != nil {
 		return err
+	}
+	if len(records) == 0 {
+		if err := r.syncStatePath(); err != nil {
+			return err
+		}
 	}
 	records, err = change(records)
 	if err != nil {
