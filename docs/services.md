@@ -52,7 +52,7 @@ The request body limits default to 64 MiB, 512 MiB for pyannote and 256 KiB for 
 
 ## Jobs and usage
 
-Keep `native-jobs.sqlite` in the MAG state directory on persistent storage. The database holds job identifiers, owner and key IDs, and terminal measurements. MAG records ownership before returning an accepted submission and reconciles outstanding jobs after restart. Concurrent polls and reconciliation update the same job. Completion measurements are attributed to the submission key and count once. Request accounting tracks the key used for each client operation.
+The configured database holds job identifiers, owner and key IDs, and terminal measurements. MAG records ownership before returning an accepted submission and reconciles outstanding jobs after restart. Concurrent polls and reconciliation update the same job. Completion measurements are attributed to the submission key and count once. Request accounting tracks the key used for each client operation.
 
 A successful MinerU task records documents and available page counts. GLiNER records successful text extraction requests. Pyannote records reported audio duration, and video records completed jobs and reported generated duration. Missing measurements appear in metrics. A later successful status response can supply a missing measurement for the existing completion. A backend that only returns video status and ID leaves generated duration unknown.
 

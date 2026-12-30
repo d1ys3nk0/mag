@@ -55,7 +55,7 @@ existing personal MAG owner and grants access to that owner's bindings in
 the granted groups. The mapping must be in place at first import for that
 identity. An import that would change established ownership fails as a whole.
 
-Stop MAG and use the same OS user, `MAG_HOME` and configuration as the server.
+Use the server configuration and the same database and encryption settings as the server. For standalone SQLite, use the same OS user and `MAG_HOME`.
 
 ```sh
 mag --config ./config.yaml keys import-litellm --file ./litellm-keys.json \
@@ -77,5 +77,4 @@ can record a block or revocation or shorten an expiration. Revocation and
 blocking are retained in the registry, so a stale snapshot cannot restore a
 disabled key. Include any observed source revocations explicitly because
 missing rows leave previously imported credentials in place. Keep the current
-registry when restoring MAG to preserve its revocation state. Older MAG
-releases cannot read registries written with the expanded grant schema.
+registry when restoring MAG to preserve its revocation state. Restoring old database state can restore revoked grants.

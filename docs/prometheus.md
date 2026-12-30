@@ -129,12 +129,9 @@ measurement.
 
 Request and consumption metrics are available with session history disabled.
 
-MAG keeps request and synchronous consumption aggregates in `usage-totals.json` under `MAG_HOME`.
-Keep the same state across restarts and upgrades and back it up with MAG
-stopped. MAG commits completed observations to disk under a writer lock. An
-interrupted process can lose work that did not reach a terminal response or
-session teardown. `mag_usage_persistence_errors_total` counts failed writes
-in the current process.
+MAG stores request and synchronous consumption aggregates in the configured database. Keep it across restarts and upgrades and use a consistent backup. An interrupted process can lose work that did not reach a terminal response or session teardown. `mag_usage_persistence_errors_total` counts failed writes in the current process.
+
+Cumulative database-backed series are shared across replicas. Scraping each replica exposes the same totals: select one healthy target or deduplicate these series before aggregation; summing replicas double counts them. Process-local series and subscription observations can differ between replicas.
 
 ## Subscription usage
 
@@ -186,7 +183,7 @@ provider-reported usage and the `token_kind` values described above.
 | `mag_subscription_quota_rejections_total` | Counter | `group`, `subscription`, `reason` (`policy` or `provider`). Policy counts blocked selection attempts, including alternatives; provider counts quota notifications, deduplicated per source until the next admitted socket turn. |
 | `mag_subscription_reassignments_total` | Counter | `group`, `from_subscription`, `to_subscription`. Completed key pin switches. |
 
-Request and token totals persist with `usage-totals.json`. Rejection and
+Request and token totals persist in the configured database. Rejection and
 reassignment counters reset on process restart. Bindings are read from the
 persisted affinity state at scrape time. Eligibility uses cached router state,
 not a fresh provider poll; after restart it cannot establish prior quota
@@ -208,7 +205,7 @@ admin API and its separate token.
 | `mag_key_unattributed_tokens_total` | Counter | Same labels plus `token_kind`. Provider-reported tokens for those requests. |
 | `mag_key_unattributed_usage_missing_total` | Counter | `key_id`, `key_alias`, `model`. Unattributed requests without reported usage. |
 | `mag_session_persistence_errors_total` | Counter | Write or pruning failures in the current process. |
-| `mag_session_scrape_success` | Gauge | 1 when the SQLite snapshot can be read, 0 on failure. Inference and subscription metrics remain available. |
+| `mag_session_scrape_success` | Gauge | 1 when the database snapshot can be read, 0 on failure. Inference and subscription metrics remain available. |
 
 Unattributed requests and tokens are already part of the inference totals.
 Session retention removes detail while preserving the lifetime counters.

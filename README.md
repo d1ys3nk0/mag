@@ -135,7 +135,7 @@ Keep the state directory writable and persistent so rotated credentials survive 
 
 ## Manage client keys
 
-Use the same MAG release for the CLI and the server, with the same `MAG_HOME` and OS user. Stop MAG before replacing the server and CLI together during an upgrade. Create keys with the server running or stopped, even before signing in to ChatGPT. In this example, `adapter` is a configured group for an HTTP Responses gateway. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
+Use a CLI release compatible with the server and point both at the same database. For standalone SQLite, use the same `MAG_HOME` and OS user. For PostgreSQL, supply the same `MAG_DATABASE_URL` and encryption configuration to every CLI and replica. See [operations](docs/operations.md) for rolling upgrades. Create keys with the server running or stopped, even before signing in to ChatGPT. In this example, `adapter` is a configured group for an HTTP Responses gateway. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
 
 ```sh
 mag --config ./config.yaml keys create --name "Responses gateway" --service --group adapter
@@ -145,7 +145,7 @@ mag keys rotate ID
 mag keys revoke ID
 ```
 
-Creation prints JSON with the key ID, stable owner ID, display name, groups and secret. Capture the secret directly into protected storage. Listing returns metadata through the running service's private Unix socket or reads the registry file when the socket is unavailable. Use `keys rotate ID` to issue a replacement for the same owner and scopes. Install the replacement in the client, verify access and revoke the previous ID. If the previous key was compromised, revoke it as soon as the replacement is secured. If output fails after saving a key, inspect the list before retrying.
+Creation prints JSON with the key ID, stable owner ID, display name, groups and secret. Capture the secret directly into protected storage. Listing reads metadata from the database. Use `keys rotate ID` to issue a replacement for the same owner and scopes. Install the replacement in the client, verify access and revoke the previous ID. If the previous key was compromised, revoke it as soon as the replacement is secured. If output fails after saving a key, inspect the list before retrying.
 
 Use separate groups for people and production apps. Give each app an ordinary
 stable owner, then issue additional credentials with `keys create --owner ID`.
@@ -156,11 +156,9 @@ see [MAG client keys and LiteLLM migration](docs/keys.md).
 
 Conversation bindings use the URL group, authenticated owner ID and thread or session identifier. Display names may repeat. Replacement keys retain the owner's bindings. Keys issued before owner IDs were introduced still authenticate with their original scopes and start a per-key binding namespace. Issue separate owned keys for their users and revoke the legacy keys.
 
-When MAG is running, revocation succeeds only after the server saves the denial and closes active requests and WebSockets for that key. This includes WebSockets waiting for another turn. If the CLI cannot confirm completion, retry with the same ID. If the service remains unavailable, stop MAG completely and retry offline before restarting it. Keys created while MAG is running work immediately, including after revoking the last key.
+Revocation denies subsequent requests using the key. Replicas periodically check revocations and close active requests and WebSockets once observed; database failures can delay that cutoff. Revoking a MAG service key affects all traffic using that key. Revoke an individual employee's credential through the service that issued it.
 
-Revoking a MAG service key disconnects all traffic using that key. Revoke an individual employee's credential through the service that issued it.
-
-The registry stores hashes in an owner-only file in the state directory. Use a private local filesystem with file locking and retain the state across restarts. Restoring an old registry can restore revoked grants. Key commands operate independently of subscription credentials.
+The database stores key hashes and grants. Protect the database and backups; restoring old state can restore revoked grants. Key commands operate independently of subscription credentials.
 
 ## Connect Codex
 
@@ -272,7 +270,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the state directory and `MAG_CREDENTIAL_STORE=file`, then give the container user ownership.
+The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the same database directory, then give the container user ownership.
 
 To deploy with environment inputs, inject the upstream and metrics variables referenced by your configuration into the Compose process before starting it. The example forwards `MAG_UPSTREAM_PRIMARY_KEY`, `MAG_UPSTREAM_SECONDARY_KEY`, `MAG_METRICS_TOKEN` and `MAG_MONITORING_ADMIN_TOKEN`. Add any other configured variable names to the service's `environment` list. For a one-time ChatGPT import, inject `MAG_CHATGPT_AUTH` into the Compose process and run:
 
@@ -280,7 +278,7 @@ To deploy with environment inputs, inject the upstream and metrics variables ref
 docker compose run --rm -e MAG_CHATGPT_AUTH mag auth main --env MAG_CHATGPT_AUTH
 ```
 
-Use your configured subscription name in place of `main`. Remove the import variable from the invoking environment afterward. MAG stores refreshed credentials and the client key registry in the writable state directory. Apply environment-based secret rotation by recreating the Compose service with the new environment.
+Use your configured subscription name in place of `main`. Remove the import variable from the invoking environment afterward. MAG stores refreshed credentials and client keys in the database. Apply environment-based secret rotation by recreating the Compose service with the new environment.
 
 To list or revoke keys in a running Compose service, use the installed binary in the container.
 
@@ -296,23 +294,15 @@ For backup, stop MAG, save the whole data directory in encrypted storage with ow
 See [Prometheus metrics](docs/prometheus.md) for scrape configuration, available
 metrics and PromQL examples for Grafana. Enable optional
 [session history](docs/session-history.md) to retain session and token details
-in SQLite and inspect them through the private admin API.
+in the configured database and inspect them through the private admin API.
 
 ## Client authentication and storage
 
-Every client request requires a scoped MAG key for its URL group. To upgrade an existing MAG configuration, remove the `server.auth` block and the old shared token from the service environment. Keep the existing state directory, subscription definitions and group names. Issue a new key with `mag keys create`, configure the client to use that key and change bare `/v1` URLs to `/default/v1`. Existing ChatGPT sign-ins continue to work. Scope a service key to its dedicated group.
+Every group API request requires a scoped MAG key. The unauthenticated `GET` and `HEAD /readyz` endpoint checks database connectivity and returns 503 during drain or database failure. The listener uses plaintext HTTP; restrict network access and use TLS termination for remote clients.
 
-The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
+By default MAG stores state in `MAG_HOME/mag.db` (or the user configuration directory when `MAG_HOME` is unset). Set `MAG_DATABASE_URL` to a PostgreSQL URL for a shared database and active-active replicas. `MAG_ENCRYPTION_KEY`, when set, must be standard base64 encoding of exactly 32 bytes; MAG uses AES-GCM to encrypt OAuth state. Without it OAuth state is unencrypted. All processes using a database must use the same encryption mode and key. Startup fails on a mismatch. Protect the database, connection URL, key and backups. See [operations](docs/operations.md) for deployment, recovery and upgrades.
 
-`MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, Linux Secret Service stores an encryption key per subscription. On headless Linux, MAG falls back to owner-only files if Secret Service is unavailable; on a desktop, it reports an error instead. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
-
-## Upgrade from v0.1.0
-
-Stop MAG and the processes that can write its state. Back up the configuration and state, keep the same `MAG_HOME`, OS account, credential backend, group names and subscription names, and validate the existing configuration with the new binary. Upgrade the CLI and server together. Check existing key access and subscription readiness before enabling the new groups.
-
-Existing keys retain their original scopes. Each pre-upgrade key starts a separate affinity namespace. Verify critical resumed conversations after upgrading because an older group-wide binding can be assigned anew. Replace old keys deliberately. New owner-scoped keys support rotation with affinity retention. The v0.1.0 binary rejects key registries containing the new owner fields, so an image-only downgrade can break key authorization after new keys have been issued. Keep downgrade state handling explicit and account for revocations and rotated credentials. An old key backup can restore revoked grants. An old OAuth credential backup can require a new ChatGPT sign-in.
-
-The offline STP transfer command was removed. Use v0.1.0 to complete or recover an in-progress transfer before upgrading. Existing MAG sessions with completed transfers use the regular MAG state paths.
+This version does not migrate earlier file-based state. On upgrade from a previous release, provision a new database, issue client keys again and reauthenticate subscriptions. Old keys, OAuth sessions, affinity, job and monitoring history are not imported.
 
 ## Forwarding
 

@@ -8,9 +8,7 @@ protected environment or file and restart MAG after rotation. The admin API
 shares the metrics listener. Keep it on a private network or protected tunnel
 and use TLS across untrusted networks.
 
-MAG stores session metadata and usage in `usage-sessions.sqlite` under
-`MAG_HOME`. Restrict access to the database and backups, and back up state
-with MAG stopped. Retention uses each session's last activity.
+MAG stores session metadata and usage in the configured database. Restrict access to the database and backups. For standalone SQLite, stop MAG before backing up `MAG_HOME/mag.db`; use a consistent PostgreSQL backup for shared deployments. Retention uses each session's last activity.
 `monitoring.retention_days` defaults to `0`, which retains history
 indefinitely.
 
