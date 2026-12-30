@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -29,12 +31,15 @@ type rolloutBalancer struct {
 
 func (b *rolloutBalancer) RoundTrip(req *http.Request) (*http.Response, error) {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
+	var once sync.Once
+	sent := func() { once.Do(b.mu.RUnlock) }
+	defer sent()
 	if len(b.targets) == 0 {
 		return nil, fmt.Errorf("no ready replicas")
 	}
 	target := b.targets[(b.next.Add(1)-1)%uint64(len(b.targets))]
-	req = req.Clone(req.Context())
+	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { sent() }}
+	req = req.Clone(httptrace.WithClientTrace(req.Context(), trace))
 	req.URL.Scheme, req.URL.Host = "http", target.addr
 	response, err := b.transport.RoundTrip(req)
 	if err == nil && (response.StatusCode == http.StatusOK || response.StatusCode == http.StatusSwitchingProtocols) {
@@ -43,9 +48,8 @@ func (b *rolloutBalancer) RoundTrip(req *http.Request) (*http.Response, error) {
 	return response, err
 }
 
-// Only add targets after a successful readiness probe. Retiring a target waits
-// for previously dispatched requests to reach response headers or upgrade,
-// then routes new traffic elsewhere while the existing bodies and sockets drain.
+// Add targets after readiness succeeds. Retiring a target stops new
+// dispatches and lets already selected requests finish writing to it.
 func (b *rolloutBalancer) routeTo(targets ...*replica) {
 	b.mu.Lock()
 	b.targets = targets
@@ -90,24 +94,31 @@ func (c testClient) socket(ctx context.Context, thread, input string) (*websocke
 	return socket, nil
 }
 
+type responseIdentity struct{ Account, Credential string }
+
 func (c testClient) account(ctx context.Context, thread string) (string, error) {
+	identity, err := c.identity(ctx, thread)
+	return identity.Account, err
+}
+
+func (c testClient) identity(ctx context.Context, thread string) (responseIdentity, error) {
 	response, err := c.response(ctx, thread, `{"model":"gpt-5","input":"hello"}`)
 	if err != nil {
-		return "", err
+		return responseIdentity{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-		return "", fmt.Errorf("HTTP status %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		return responseIdentity{}, fmt.Errorf("HTTP status %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
-	var result struct{ Account string }
+	var result responseIdentity
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		return "", err
+		return responseIdentity{}, err
 	}
 	if result.Account != "main" && result.Account != "second" {
-		return "", fmt.Errorf("unexpected upstream account")
+		return responseIdentity{}, fmt.Errorf("unexpected upstream account")
 	}
-	return result.Account, nil
+	return result, nil
 }
 
 func (c testClient) sse(ctx context.Context, thread, input string) (*bufio.Reader, io.Closer, error) {
@@ -245,6 +256,48 @@ func expectRevoked(t *testing.T, client testClient, key string) {
 	}
 }
 
+func expectHistory(t *testing.T, client *http.Client, target *replica, keyID string, count int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			"http://"+target.monitoring+"/admin/sessions?key_id="+url.QueryEscape(keyID), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		response, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page struct {
+			Total    int
+			Sessions []struct {
+				TotalTokens int `json:"total_tokens"`
+			}
+		}
+		decodeErr := json.NewDecoder(response.Body).Decode(&page)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK || decodeErr != nil {
+			t.Fatalf("read candidate-written history: HTTP %d, %v", response.StatusCode, decodeErr)
+		}
+		if page.Total == count {
+			for _, session := range page.Sessions {
+				if session.TotalTokens != 9 {
+					t.Fatalf("unexpected persisted session usage: %d", session.TotalTokens)
+				}
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("candidate-written session count = %d, expected %d", page.Total, count)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	dsn, candidate := os.Getenv("MAG_TEST_DATABASE_URL"), os.Getenv("MAG_TEST_CANDIDATE_BINARY")
 	if dsn == "" || candidate == "" {
@@ -260,16 +313,18 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	next := newReplica(t, candidate, dsn, upstream)
 	rollback := newReplica(t, previous, dsn, upstream)
 
-	old.seed(t, upstream)
-	issueKey := func(name string) struct{ ID, Secret string } {
-		data := old.command(t, "keys", "create", "--name", name, "--group", "default")
+	for _, name := range []string{"main", "second"} {
+		old.importCredential(t, name, upstream.token)
+	}
+	issueKey := func(target *replica, name string) struct{ ID, Secret string } {
+		data := target.command(t, "keys", "create", "--name", name, "--group", "default")
 		var key struct{ ID, Secret string }
 		if err := json.Unmarshal(data, &key); err != nil || key.ID == "" || key.Secret == "" {
 			t.Fatal("unexpected key creation result")
 		}
 		return key
 	}
-	active, revoked := issueKey("persistent"), issueKey("revocation")
+	active, revoked := issueKey(old, "persistent"), issueKey(old, "revocation")
 	transport := &http.Transport{DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	httpClient := &http.Client{Transport: transport, Timeout: 20 * time.Second}
@@ -329,6 +384,28 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	ordinary := make(chan error, 1)
+	go func() {
+		response, err := client.response(t.Context(), "long-http", `{"model":"gpt-5","input":"hold-ordinary"}`)
+		if err == nil {
+			defer response.Body.Close()
+			var identity responseIdentity
+			if response.StatusCode != http.StatusOK {
+				err = fmt.Errorf("held request status %d", response.StatusCode)
+			} else {
+				err = json.NewDecoder(response.Body).Decode(&identity)
+			}
+		}
+		ordinary <- err
+	}()
+	select {
+	case <-upstream.startedHTTP:
+	case err := <-ordinary:
+		t.Fatalf("ordinary request finished before drain: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ordinary request did not reach the upstream before drain")
+	}
+
 	if next.status(probe) == http.StatusOK {
 		t.Fatal("candidate is ready before startup")
 	}
@@ -338,6 +415,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	waitTraffic(t, old, next)
 	verifyAffinity(next)
 	balancer.routeTo(next)
+	waitTraffic(t, next)
 	if err := old.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -346,6 +424,9 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	next.command(t, "keys", "revoke", revoked.ID)
 	expectRevoked(t, client, revoked.Secret)
 	upstream.releaseHeld()
+	if err := <-ordinary; err != nil {
+		t.Fatalf("held ordinary HTTP failed during drain: %v", err)
+	}
 	if err := expectEvent(stream, "finished"); err != nil {
 		t.Fatal(err)
 	}
@@ -354,17 +435,49 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	}
 	expectExit(t, old)
 
+	candidateKey := issueKey(next, "candidate-written")
+	candidateClient := client
+	candidateClient.key = candidateKey.Secret
+	candidateClient.base = "http://" + next.addr
+	written := make(map[string]string)
+	writtenCount := 0
+	for len(written) < 2 && writtenCount < 10 {
+		thread := fmt.Sprintf("candidate-thread-%d", writtenCount)
+		account, err := candidateClient.account(t.Context(), thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written[account] = thread
+		writtenCount++
+	}
+	if len(written) != 2 {
+		t.Fatal("candidate did not write affinity for both accounts")
+	}
+	next.importCredential(t, "main", upstream.candidateToken)
+
 	rollback.start(t)
 	rollback.waitStatus(t, probe, http.StatusOK)
 	balancer.routeTo(next, rollback)
 	waitTraffic(t, next, rollback)
 	verifyAffinity(rollback)
 	balancer.routeTo(rollback)
+	waitTraffic(t, rollback)
 	if err := next.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	expectExit(t, next)
 	waitTraffic(t, rollback)
+	expectHistory(t, httpClient, rollback, candidateKey.ID, writtenCount)
+	candidateClient.base = "http://" + rollback.addr
+	for _, account := range []string{"second", "main"} {
+		actual, err := candidateClient.identity(t.Context(), written[account])
+		if err != nil || actual.Account != account {
+			t.Fatalf("candidate-written affinity for %s lost after rollback: %+v, %v", account, actual, err)
+		}
+		if account == "main" && actual.Credential != "candidate" {
+			t.Fatal("rollback did not read the OAuth credential written by the candidate")
+		}
+	}
 	expectRevoked(t, client, revoked.Secret)
 	for _, replica := range []*replica{old, next, rollback} {
 		if _, err := os.Stat(replica.root); !os.IsNotExist(err) {

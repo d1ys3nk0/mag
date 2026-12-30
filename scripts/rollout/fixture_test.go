@@ -61,21 +61,29 @@ func isolatedDatabase(t *testing.T, dsn string) string {
 }
 
 type origin struct {
-	proxy, ca   string
-	token       string
-	flushHTTP   chan struct{}
-	releaseWS   chan struct{}
-	releaseOnce sync.Once
+	proxy, ca                         string
+	token, candidateToken             string
+	startedHTTP                       chan struct{}
+	releaseHTTP, flushHTTP, releaseWS chan struct{}
+	releaseOnce                       sync.Once
 }
 
 func startOrigin(t *testing.T) *origin {
 	t.Helper()
 	now := time.Now()
 	claims := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"exp":%d}`, now.Add(time.Hour).Unix()))
-	fixture := &origin{token: "synthetic." + claims + ".rollout", flushHTTP: make(chan struct{}), releaseWS: make(chan struct{})}
+	fixture := &origin{
+		token:          "synthetic." + claims + ".rollout",
+		candidateToken: "synthetic." + claims + ".candidate",
+		startedHTTP:    make(chan struct{}, 1),
+		releaseHTTP:    make(chan struct{}),
+		flushHTTP:      make(chan struct{}),
+		releaseWS:      make(chan struct{}),
+	}
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		account := r.Header.Get("ChatGPT-Account-ID")
-		if r.Header.Get("Authorization") != "Bearer "+fixture.token || (account != "main" && account != "second") {
+		credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if (credential != fixture.token && credential != fixture.candidateToken) || (account != "main" && account != "second") {
 			t.Logf("synthetic origin denied %s %s", r.Method, r.URL.Path)
 			http.Error(w, "unexpected upstream authorization", http.StatusUnauthorized)
 			return
@@ -147,6 +155,7 @@ func startOrigin(t *testing.T) *origin {
 
 func (o *origin) releaseHeld() {
 	o.releaseOnce.Do(func() {
+		close(o.releaseHTTP)
 		close(o.flushHTTP)
 		close(o.releaseWS)
 	})
@@ -199,8 +208,23 @@ func (o *origin) respond(w http.ResponseWriter, r *http.Request, account string)
 		fmt.Fprintf(w, "data: finished %s\n\n", account)
 		return
 	}
+	if strings.Contains(string(body), "hold-ordinary") {
+		select {
+		case o.startedHTTP <- struct{}{}:
+		default:
+		}
+		select {
+		case <-o.releaseHTTP:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	credential := "original"
+	if r.Header.Get("Authorization") == "Bearer "+o.candidateToken {
+		credential = "candidate"
+	}
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"account":%q}`, account)
+	fmt.Fprintf(w, `{"account":%q,"credential":%q,"model":"gpt-5","usage":{"input_tokens":7,"output_tokens":2}}`, account, credential)
 }
 
 func newFixtureCertificate(t *testing.T) ([]byte, []byte) {
@@ -227,8 +251,11 @@ func newFixtureCertificate(t *testing.T) ([]byte, []byte) {
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
 }
 
+const adminToken = "synthetic-rollout-monitoring-token"
+
 type replica struct {
 	binary, config, addr string
+	monitoring           string
 	root                 string
 	env                  []string
 	cmd                  *exec.Cmd
@@ -246,24 +273,32 @@ func newReplica(t *testing.T, binary, dsn string, origin *origin) *replica {
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
+	defer l.Close()
+	monitor, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer monitor.Close()
 	config := fmt.Sprintf(`---
 
 server:
   host: 127.0.0.1
   port: %d
   shutdown_timeout: 15s
+metrics:
+  listen: %q
+monitoring:
+  admin_token_env: MAG_ROLLOUT_ADMIN_TOKEN
 subscriptions:
   main: {provider: chatgpt}
   second: {provider: chatgpt}
 groups:
   default: {subscriptions: [main, second], strategy: round-robin}
-`, port)
+`, l.Addr().(*net.TCPAddr).Port, monitor.Addr().String())
 	r := &replica{
-		binary: binary, root: root, config: filepath.Join(dir, "config.yaml"), addr: fmt.Sprintf("127.0.0.1:%d", port),
+		binary: binary, root: root, config: filepath.Join(dir, "config.yaml"), addr: l.Addr().String(), monitoring: monitor.Addr().String(),
 		env: append(os.Environ(), "MAG_HOME="+root, "MAG_DATABASE_URL="+dsn, "MAG_ENCRYPTION_KEY="+base64.StdEncoding.EncodeToString(make([]byte, 32)),
-			"SSL_CERT_FILE="+origin.ca, "HTTPS_PROXY="+origin.proxy, "HTTP_PROXY="+origin.proxy, "NO_PROXY=127.0.0.1"),
+			"MAG_ROLLOUT_ADMIN_TOKEN="+adminToken, "SSL_CERT_FILE="+origin.ca, "HTTPS_PROXY="+origin.proxy, "HTTP_PROXY="+origin.proxy, "NO_PROXY=127.0.0.1"),
 	}
 	if err := os.WriteFile(r.config, []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -284,21 +319,19 @@ func (r *replica) command(t *testing.T, args ...string) []byte {
 	return out
 }
 
-func (r *replica) seed(t *testing.T, origin *origin) {
+func (r *replica) importCredential(t *testing.T, name, token string) {
 	t.Helper()
-	for _, name := range []string{"main", "second"} {
-		doc, err := json.Marshal(map[string]any{"tokens": map[string]string{
-			"account_id": name, "access_token": origin.token, "refresh_token": "fixture-" + name,
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(t.TempDir(), "auth.json")
-		if err := os.WriteFile(file, doc, 0600); err != nil {
-			t.Fatal(err)
-		}
-		r.command(t, "auth", name, "--file", file)
+	doc, err := json.Marshal(map[string]any{"tokens": map[string]string{
+		"account_id": name, "access_token": token, "refresh_token": "fixture-" + name,
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	file := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(file, doc, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.command(t, "auth", name, "--file", file)
 }
 
 func (r *replica) start(t *testing.T) {
