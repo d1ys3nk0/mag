@@ -76,9 +76,21 @@ func TestShutdownDrainsUpgradedConnections(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer listener.Close()
+			releaseSSE := make(chan struct{})
 			gate := &requestGate{
 				ping: func(context.Context) error { return nil },
 				handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/sse" {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprint(w, "data: started\n\n")
+						_ = http.NewResponseController(w).Flush()
+						select {
+						case <-releaseSSE:
+							fmt.Fprint(w, "data: finished\n\n")
+						case <-r.Context().Done():
+						}
+						return
+					}
 					conn, rw, err := http.NewResponseController(w).Hijack()
 					if err != nil {
 						t.Error(err)
@@ -122,6 +134,14 @@ func TestShutdownDrainsUpgradedConnections(t *testing.T) {
 				_, _ = io.Copy(io.Discard, response.Body)
 				return response.StatusCode
 			}
+			var stream *http.Response
+			if !force {
+				stream, err = client.Get(url + "/sse")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stream.Body.Close()
+			}
 			if status := check("/readyz"); status != http.StatusOK {
 				t.Fatalf("ready status = %d", status)
 			}
@@ -143,6 +163,11 @@ func TestShutdownDrainsUpgradedConnections(t *testing.T) {
 			}
 			if _, err := conn.Write([]byte{1}); err != nil {
 				t.Fatalf("upgrade closed during drain: %v", err)
+			}
+			close(releaseSSE)
+			body, err := io.ReadAll(stream.Body)
+			if err != nil || string(body) != "data: started\n\ndata: finished\n\n" {
+				t.Fatalf("drained SSE response: %q, %v", body, err)
 			}
 			if err := <-done; err != nil {
 				t.Fatalf("shutdown: %v", err)
@@ -394,6 +419,7 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Close()
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -470,6 +496,14 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 		t.Fatal("MAG did not start")
 	}
 	c := &http.Client{Timeout: 5 * time.Second}
+	ready, err := c.Get(base + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready.Body.Close()
+	if ready.StatusCode != http.StatusOK {
+		t.Fatalf("unauthenticated readiness status = %d", ready.StatusCode)
+	}
 	request := func(c *http.Client, method, url, token, body string, status int) string {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))

@@ -18,6 +18,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/history"
 	"github.com/d1ys3nk0/mag/internal/metrics"
 	"github.com/d1ys3nk0/mag/internal/secret"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 type monitoringService struct {
@@ -28,7 +29,7 @@ type monitoringService struct {
 	failures atomic.Uint64
 }
 
-func startMonitoring(ctx context.Context, dir string, cfg *config.Monitoring, diagnostics io.Writer) (*monitoringService, error) {
+func startMonitoring(ctx context.Context, database *state.Store, cfg *config.Monitoring, diagnostics io.Writer) (*monitoringService, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -39,7 +40,7 @@ func startMonitoring(ctx context.Context, dir string, cfg *config.Monitoring, di
 	if len(token) < 24 || strings.HasPrefix(token, "mag_") {
 		return nil, errors.New("monitoring requires a dedicated admin token of at least 24 characters outside the MAG key namespace")
 	}
-	store, err := history.Open(dir)
+	store, err := history.FromStore(database)
 	if err != nil {
 		return nil, fmt.Errorf("open session monitoring: %w", err)
 	}

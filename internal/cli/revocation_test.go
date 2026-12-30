@@ -13,6 +13,11 @@ import (
 )
 
 func TestManagedRevocationCutsOffActiveStream(t *testing.T) {
+	t.Run("local control", func(t *testing.T) { testRevocationCutsOffActiveStream(t, true) })
+	t.Run("database watch", func(t *testing.T) { testRevocationCutsOffActiveStream(t, false) })
+}
+
+func testRevocationCutsOffActiveStream(t *testing.T, local bool) {
 	keys := clientkey.Open(t.TempDir())
 	service, secret, err := keys.Create("Service", []string{"default"})
 	if err != nil {
@@ -44,11 +49,23 @@ func TestManagedRevocationCutsOffActiveStream(t *testing.T) {
 	server.Config.ConnContext = keyConnContext
 	server.Start()
 	defer server.Close()
-	control, err := keys.StartControl(gate.revoke)
-	if err != nil {
-		t.Fatal(err)
+	revoke := keys.Revoke
+	if local {
+		control, err := keys.StartControl(gate.revoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer control.Close()
+		revoke = keys.RevokeManaged
+	} else {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			gate.watchRevocations(ctx)
+		}()
+		defer func() { cancel(); <-done }()
 	}
-	defer control.Close()
 	request := func(path, token string) *http.Response {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -66,13 +83,21 @@ func TestManagedRevocationCutsOffActiveStream(t *testing.T) {
 		return resp
 	}
 	stream := request("/stream", secret)
-	if err := keys.RevokeManaged(service.ID); err != nil {
+	if err := revoke(service.ID); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-exited:
-	default:
-		t.Fatal("received success while revoked stream was still running")
+	if local {
+		select {
+		case <-exited:
+		default:
+			t.Fatal("received success while revoked stream was still running")
+		}
+	} else {
+		select {
+		case <-exited:
+		case <-time.After(4 * time.Second):
+			t.Fatal("database revocation did not stop the admitted stream")
+		}
 	}
 	if _, err := io.ReadAll(stream.Body); err == nil {
 		t.Fatal("revoked client stream was not disconnected")
@@ -80,7 +105,7 @@ func TestManagedRevocationCutsOffActiveStream(t *testing.T) {
 	if request("/models", secret).StatusCode != 401 || request("/models", other).StatusCode != 204 {
 		t.Fatal("revocation did not isolate the affected key")
 	}
-	if err := keys.RevokeManaged(service.ID); err != nil {
+	if err := revoke(service.ID); err != nil {
 		t.Fatalf("retry after completed revocation: %v", err)
 	}
 }

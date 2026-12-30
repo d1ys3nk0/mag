@@ -45,6 +45,7 @@ func TestMonitoringRunPersistsSessionAndSeparatesCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer manager.Close()
 	key, keyToken, err := clientkey.Open(dir).Create("Fixture", []string{"fixture"})
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +171,7 @@ func TestMonitoringRunPersistsSessionAndSeparatesCredentials(t *testing.T) {
 			t.Errorf("missing sample: %s", want)
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "usage-sessions.sqlite"))
+	raw, err := os.ReadFile(filepath.Join(dir, "mag.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

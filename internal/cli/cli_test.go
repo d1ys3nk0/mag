@@ -110,6 +110,7 @@ func TestAuthImportsEnvironmentDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer manager.Close()
 	session, err := manager.Read("main", "chatgpt")
 	if err != nil {
 		t.Fatal(err)

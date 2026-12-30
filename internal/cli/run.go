@@ -39,7 +39,8 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return err
 	}
 	defer listener.Close()
-	totals, err := metrics.Open(m.Root())
+	store := m.Store()
+	totals, err := metrics.FromStore(store)
 	if err != nil {
 		return fmt.Errorf("open usage totals: %w", err)
 	}
@@ -48,12 +49,12 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			fmt.Fprintln(diagnostics, "usage totals could not be persisted on shutdown")
 		}
 	}()
-	keys := clientkey.Open(m.Root())
+	keys := clientkey.FromStore(m.Root(), store)
 	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
-	monitor, err := startMonitoring(runCtx, m.Root(), cfg.Monitoring, diagnostics)
+	monitor, err := startMonitoring(runCtx, store, cfg.Monitoring, diagnostics)
 	if err != nil {
 		return err
 	}
@@ -104,12 +105,21 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
 		return routes.AdmitKey(keys, w, req)
 	}, dispatch)
-	control, err := keys.StartControl(admission.revoke)
-	if err != nil {
-		return fmt.Errorf("start mandatory local key control: %w", err)
+	if store.Postgres {
+		revocationsDone := make(chan struct{})
+		go func() {
+			defer close(revocationsDone)
+			admission.watchRevocations(runCtx)
+		}()
+		defer func() { stop(); <-revocationsDone }()
+	} else {
+		control, err := keys.StartControl(admission.revoke)
+		if err != nil {
+			return fmt.Errorf("start mandatory local key control: %w", err)
+		}
+		defer control.Close()
 	}
-	defer control.Close()
-	native, err = service.Open(m.Root(), cfg.Groups, nil)
+	native, err = service.FromStore(store, cfg.Groups, nil)
 	if err != nil {
 		return err
 	}
@@ -125,7 +135,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return err
 	}
 	defer stopMetrics()
-	gate := &requestGate{handler: admission}
+	gate := &requestGate{handler: admission, ping: store.DB.PingContext}
 	server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)

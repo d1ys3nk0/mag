@@ -35,7 +35,6 @@ type keyGate struct {
 	admit   func(http.ResponseWriter, *http.Request) (*http.Request, string)
 	handler http.Handler
 	mu      sync.Mutex
-	closed  bool
 	active  map[string]map[*keyOperation]struct{}
 }
 
@@ -45,11 +44,6 @@ func newKeyGate(keys clientkey.Registry, admit func(http.ResponseWriter, *http.R
 
 func (g *keyGate) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
-		return
-	}
 	req, id := g.admit(w, request)
 	if req == nil {
 		g.mu.Unlock()
@@ -111,13 +105,50 @@ func (op *keyOperation) stop() {
 	}
 }
 
-func (g *keyGate) stop() {
+func (g *keyGate) watchRevocations(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.cutOffRevoked(ctx)
+		}
+	}
+}
+
+func (g *keyGate) cutOffRevoked(ctx context.Context) {
+	g.mu.Lock()
+	known := make(map[string][]*keyOperation, len(g.active))
+	for id, operations := range g.active {
+		for op := range operations {
+			known[id] = append(known[id], op)
+		}
+	}
+	g.mu.Unlock()
+	if len(known) == 0 {
+		return
+	}
+
+	// Only stop operations that were admitted before the registry snapshot.
+	// A key created concurrently with the database read could be absent from it.
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	keys, err := g.keys.ListContext(ctx)
+	if err != nil {
+		return
+	}
+	for _, key := range keys {
+		delete(known, key.ID)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.closed = true
-	for _, ops := range g.active {
-		for op := range ops {
-			op.stop()
+	for id, operations := range known {
+		for _, op := range operations {
+			if _, active := g.active[id][op]; active {
+				op.stop()
+			}
 		}
 	}
 }

@@ -107,6 +107,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		if err != nil {
 			return err
 		}
+		defer m.Close()
 		return m.Delete(name)
 	}
 	cfg, err := config.Load(configPath)
@@ -121,6 +122,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer m.Close()
 	if cmd == "run" {
 		return runServer(ctx, m, cfg, diagnostics)
 	}
@@ -217,17 +219,9 @@ func showStatus(ctx context.Context, m *subscription.Manager, cfg *config.Config
 		sub := cfg.Subscriptions[n]
 		r := subscriptionReport{Name: n, Provider: sub.Provider}
 		s, err := m.Acquire(n, sub.Provider)
-		busy := errors.Is(err, subscription.ErrBusy)
-		if busy {
-			s, err = m.Read(n, sub.Provider)
-		}
 		if err == nil {
 			var usage provider.Status
-			if busy {
-				usage, err = s.Client.ReadStatus(ctx)
-			} else {
-				usage, err = s.Client.Status(ctx)
-			}
+			usage, err = s.Client.Status(ctx)
 			_ = s.Close()
 			if err == nil {
 				r.Ready = true
