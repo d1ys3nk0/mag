@@ -14,8 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-
-	"github.com/zalando/go-keyring"
 )
 
 // Store holds the secret and its persistent backend selection for one profile.
@@ -50,12 +48,12 @@ func (s *Store) Exists() (bool, error) {
 	return err == nil, err
 }
 
-// Keyring stores only a 32-byte encryption key. The encrypted credential is
-// atomically replaced on disk so large Codex tokens fit macOS Keychain limits.
+// Secret Service stores only a 32-byte encryption key; credentials are
+// atomically replaced on disk.
 
 func (s *Store) loadKey() ([]byte, error) {
-	value, err := keyring.Get("mag", s.key)
-	if errors.Is(err, keyring.ErrNotFound) {
+	value, err := secretServiceGet(s.key)
+	if errors.Is(err, errSecretNotFound) {
 		return nil, os.ErrNotExist
 	}
 	if err != nil {
@@ -136,7 +134,7 @@ func (s *Store) Save(data []byte) error {
 			if _, err := io.ReadFull(rand.Reader, key); err != nil {
 				return err
 			}
-			err = keyring.Set("mag", s.key, base64.StdEncoding.EncodeToString(key))
+			err = secretServiceSet(s.key, base64.StdEncoding.EncodeToString(key))
 			if err != nil && headlessLinux() && os.Getenv("MAG_CREDENTIAL_STORE") == "" {
 				backend = "file"
 			} else if err != nil {
@@ -152,14 +150,14 @@ func (s *Store) Save(data []byte) error {
 			aead, err := makeAEAD(key)
 			if err != nil {
 				if fresh {
-					_ = keyring.Delete("mag", s.key)
+					_ = secretServiceDelete(s.key)
 				}
 				return err
 			}
 			nonce := make([]byte, aead.NonceSize())
 			if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
 				if fresh {
-					_ = keyring.Delete("mag", s.key)
+					_ = secretServiceDelete(s.key)
 				}
 				return err
 			}
@@ -170,7 +168,7 @@ func (s *Store) Save(data []byte) error {
 		if fresh {
 			cleanupErr := removeRegular(s.secret())
 			if backend == "keyring" {
-				cleanupErr = errors.Join(cleanupErr, keyring.Delete("mag", s.key))
+				cleanupErr = errors.Join(cleanupErr, secretServiceDelete(s.key))
 			}
 			return errors.Join(err, cleanupErr)
 		}
@@ -180,7 +178,7 @@ func (s *Store) Save(data []byte) error {
 		if err := writeAtomic(s.marker(), []byte(backend)); err != nil {
 			cleanupErr := errors.Join(removeRegular(s.secret()), removeRegular(s.marker()))
 			if backend == "keyring" {
-				cleanupErr = errors.Join(cleanupErr, keyring.Delete("mag", s.key))
+				cleanupErr = errors.Join(cleanupErr, secretServiceDelete(s.key))
 			}
 			return errors.Join(err, cleanupErr)
 		}
@@ -197,8 +195,8 @@ func (s *Store) Delete() error {
 		return err
 	}
 	if backend == "keyring" {
-		err = keyring.Delete("mag", s.key)
-		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		err = secretServiceDelete(s.key)
+		if err != nil && !errors.Is(err, errSecretNotFound) {
 			return fmt.Errorf("delete credentials key from system keyring: %w", err)
 		}
 	}

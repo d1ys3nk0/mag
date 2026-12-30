@@ -40,7 +40,7 @@ type controlReply struct {
 }
 
 // controlPath uses the canonical home for symlink aliases. A hashed socket
-// path accommodates homes that exceed the Unix socket path limit on macOS.
+// path accommodates homes that exceed the Linux Unix socket path limit.
 func (r Registry) controlPath() (dir, path string, err error) {
 	root, err := filepath.EvalSymlinks(r.root)
 	if err != nil {
@@ -52,7 +52,7 @@ func (r Registry) controlPath() (dir, path string, err error) {
 	}
 	dir = filepath.Join(root, "key-control")
 	path = filepath.Join(dir, "sock")
-	// Darwin's sockaddr_un has 104 bytes for the path, including the NUL.
+	// Keep the conservative path limit used by existing installations.
 	if len(path) < 104 {
 		return dir, path, nil
 	}
