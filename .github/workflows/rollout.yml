@@ -27,8 +27,6 @@ jobs:
           --health-interval 2s
           --health-timeout 2s
           --health-retries 15
-    env:
-      MAG_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -43,5 +41,9 @@ jobs:
           go test -race -p 1 -count=1
           ./internal/state ./internal/affinity ./internal/clientkey
           ./internal/history ./internal/metrics ./internal/provider/chatgpt ./internal/service
+        env:
+          MAG_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
       - name: Exercise rolling update and rollback
         run: sh scripts/rollout.sh
+        env:
+          MAG_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
