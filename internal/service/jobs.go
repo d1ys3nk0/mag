@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -121,12 +122,72 @@ func (p *Proxy) metadataTransaction(ctx context.Context, j job, m metadata, subm
 		return err
 	}
 	// The guarded row update commits terminal state and its measurements together.
-	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state=?, units=?, missing=?, gap=0
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state=?, units=?, missing=?, gap=0
 		WHERE group_name=? AND service=? AND origin=? AND id=? AND state=''`,
-		m.state, units, missing, j.group, j.service, j.origin, j.id); err != nil {
+		m.state, units, missing, j.group, j.service, j.origin, j.id)
+	if err != nil {
 		return err
 	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if updated == 0 && m.state == "success" && len(m.units) != 0 {
+		if err := fillTerminalMeasurements(ctx, tx, j, m); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// A later successful observation can resolve a missing measurement for the same
+// job. Terminal state, attribution and already known measurements stay fixed.
+func fillTerminalMeasurements(ctx context.Context, tx *sql.Tx, j job, m metadata) error {
+	var unitsJSON, missingJSON []byte
+	err := tx.QueryRowContext(ctx, `SELECT units,missing FROM jobs
+		WHERE group_name=? AND service=? AND origin=? AND id=? AND state='success'`,
+		j.group, j.service, j.origin, j.id).Scan(&unitsJSON, &missingJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var missing []string
+	if err := json.Unmarshal(missingJSON, &missing); err != nil || len(missing) == 0 {
+		return err
+	}
+	units := map[string]float64{}
+	if err := json.Unmarshal(unitsJSON, &units); err != nil {
+		return err
+	}
+	if units == nil {
+		units = map[string]float64{}
+	}
+	remaining := missing[:0]
+	for _, name := range missing {
+		value, ok := m.units[name]
+		if !ok || slices.Contains(m.missing, name) {
+			remaining = append(remaining, name)
+			continue
+		}
+		units[name] = value
+	}
+	if len(remaining) == len(missing) {
+		return nil
+	}
+	unitsJSON, err = json.Marshal(units)
+	if err != nil {
+		return err
+	}
+	missingJSON, err = json.Marshal(remaining)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE jobs SET units=?, missing=?
+		WHERE group_name=? AND service=? AND origin=? AND id=? AND state='success'`,
+		unitsJSON, missingJSON, j.group, j.service, j.origin, j.id)
+	return err
 }
 
 // CompletedUsage returns cumulative terminal ledger totals and outstanding accounting gaps.
