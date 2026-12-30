@@ -8,35 +8,51 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
-	"syscall"
 	"time"
+
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 type Binding struct {
 	Subscription string `json:"subscription"`
 	Account      string `json:"account"`
 }
-type Store struct{ dir string }
-
-func New(root string) *Store { return &Store{dir: filepath.Join(root, "affinity")} }
-func (s *Store) path(group, id string) string {
-	sum := sha256.Sum256([]byte(group + "\x00" + id))
-	return filepath.Join(s.dir, hex.EncodeToString(sum[:])+".json")
+type Store struct {
+	root string
+	db   *state.Store
 }
+
+func New(root string) *Store { return &Store{root: root} }
+
+func FromStore(db *state.Store) *Store { return &Store{db: db} }
+
+func (s *Store) withStore(fn func(*state.Store) error) error {
+	if s.db != nil {
+		return fn(s.db)
+	}
+	db, err := state.Open(s.root)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return fn(db)
+}
+
 func (s *Store) Get(group, id string) (Binding, bool, error) {
 	var b Binding
-	data, err := os.ReadFile(s.path(group, id))
-	if errors.Is(err, os.ErrNotExist) {
-		return b, false, nil
-	}
-	if err != nil {
-		return b, false, err
-	}
-	if err = json.Unmarshal(data, &b); err != nil || b.Subscription == "" || b.Account == "" {
-		return Binding{}, false, errors.New("invalid affinity binding")
-	}
-	return b, true, nil
+	var found bool
+	err := s.withStore(func(db *state.Store) error {
+		data, err := db.Get(context.Background(), "affinity-binding", hashID(group, id))
+		if err != nil || data == nil {
+			return err
+		}
+		if json.Unmarshal(data, &b) != nil || b.Subscription == "" || b.Account == "" {
+			return errors.New("invalid affinity binding")
+		}
+		found = true
+		return nil
+	})
+	return b, found, err
 }
 
 // Put creates a binding without replacing an existing binding.
@@ -44,40 +60,14 @@ func (s *Store) Put(group, id string, b Binding) error {
 	if b.Subscription == "" || b.Account == "" {
 		return errors.New("invalid affinity binding")
 	}
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return err
-	}
-	data, err := json.Marshal(b)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(s.dir, ".binding-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if err = f.Chmod(0600); err != nil {
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Link(f.Name(), s.path(group, id)); err != nil {
-		return err
-	}
-	dir, err := os.Open(s.dir)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return s.withStore(func(db *state.Store) error {
+		return db.Update(context.Background(), "affinity-binding", hashID(group, id), func(raw []byte) ([]byte, error) {
+			if raw != nil {
+				return nil, os.ErrExist
+			}
+			return json.Marshal(b)
+		})
+	})
 }
 
 // ErrConflict reports an ambiguous or incompatible conversation identity.
@@ -125,32 +115,47 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 	if err := ctx.Err(); err != nil {
 		return Binding{}, err
 	}
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return Binding{}, err
-	}
 	groupKey := hashID("group", group)
 	if owner != "" {
 		groupKey = hashID("owner", groupKey+hashID("owner", owner))
 	}
-	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return Binding{}, err
-	}
-	defer lock.Close()
-	if err = lockGroup(ctx, int(lock.Fd())); err != nil {
-		return Binding{}, err
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	path := filepath.Join(s.dir, "group-"+groupKey+".json")
-	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}}
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		if err = json.Unmarshal(raw, &doc); err != nil || doc.Threads == nil || doc.Sessions == nil {
-			return Binding{}, errors.New("invalid affinity group")
+	var result Binding
+	err := s.withStore(func(db *state.Store) error {
+		// Untyped bindings are a separate compatibility interface and must not be
+		// interpreted as thread or session identities.
+		legacy := make(map[string]bool)
+		if owner == "" {
+			for _, id := range []string{thread, session} {
+				if id == "" {
+					continue
+				}
+				raw, err := db.Get(ctx, "affinity-binding", hashID(group, id))
+				if err != nil {
+					return err
+				}
+				legacy[id] = raw != nil
+			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return Binding{}, err
-	}
+		return db.Update(ctx, "affinity-group", groupKey, func(raw []byte) ([]byte, error) {
+			doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}}
+			if raw != nil && (json.Unmarshal(raw, &doc) != nil || doc.Threads == nil || doc.Sessions == nil) {
+				return nil, errors.New("invalid affinity group")
+			}
+			binding, changed, err := reconcileBinding(ctx, &doc, thread, session, legacy, selectBinding)
+			if err != nil {
+				return nil, err
+			}
+			result = binding
+			if !changed {
+				return raw, nil
+			}
+			return json.Marshal(doc)
+		})
+	})
+	return result, err
+}
+
+func reconcileBinding(ctx context.Context, doc *groupBindings, thread, session string, legacy map[string]bool, selectBinding func(*Binding) (Binding, error)) (Binding, bool, error) {
 	tk, sk := "", ""
 	if thread != "" {
 		tk = hashID("thread", thread)
@@ -160,18 +165,8 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 	}
 	tb, hasThread := doc.Threads[tk]
 	sb, hasSession := doc.Sessions[sk]
-	// The old format did not record the identifier type, so it cannot be migrated safely.
-	for _, item := range []struct {
-		id    string
-		known bool
-	}{{thread, hasThread}, {session, hasSession}} {
-		if owner == "" && item.id != "" && !item.known {
-			if _, found, err := s.Get(group, item.id); err != nil {
-				return Binding{}, err
-			} else if found {
-				return Binding{}, ErrConflict
-			}
-		}
+	if (!hasThread && legacy[thread]) || (!hasSession && legacy[session]) {
+		return Binding{}, false, ErrConflict
 	}
 	var existing *Binding
 	if thread != "" {
@@ -180,7 +175,7 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 		}
 		if session != "" && hasSession && sb.Standalone != nil {
 			if existing != nil && *existing != *sb.Standalone {
-				return Binding{}, ErrConflict
+				return Binding{}, false, ErrConflict
 			}
 			if existing == nil {
 				b := *sb.Standalone
@@ -192,27 +187,27 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 			b := *sb.Standalone
 			existing = &b
 		} else if len(sb.Threads) > 1 {
-			return Binding{}, ErrConflict
+			return Binding{}, false, ErrConflict
 		} else if len(sb.Threads) == 1 {
 			b, ok := doc.Threads[sb.Threads[0]]
 			if !ok {
-				return Binding{}, errors.New("invalid affinity session")
+				return Binding{}, false, errors.New("invalid affinity session")
 			}
 			existing = &b
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return Binding{}, err
+		return Binding{}, false, err
 	}
 	b, err := selectBinding(existing)
 	if err != nil {
-		return Binding{}, err
+		return Binding{}, false, err
 	}
 	if b.Subscription == "" || b.Account == "" {
-		return Binding{}, errors.New("invalid affinity binding")
+		return Binding{}, false, errors.New("invalid affinity binding")
 	}
 	if existing != nil && b != *existing {
-		return Binding{}, ErrConflict
+		return Binding{}, false, ErrConflict
 	}
 	changed := false
 	if thread != "" {
@@ -244,68 +239,7 @@ func (s *Store) reconcile(ctx context.Context, group, owner, thread, session str
 		doc.Sessions[sk] = sb
 		changed = true
 	}
-	if changed {
-		if err := writeGroup(s.dir, path, doc); err != nil {
-			return Binding{}, err
-		}
-	}
-	return b, nil
-}
-func writeGroup(dir, path string, doc groupBindings) error { return writeJSON(dir, path, doc) }
-func writeJSON(dir, path string, doc any) error {
-	data, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".group-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if err = f.Chmod(0600); err != nil {
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
-func lockGroup(ctx context.Context, fd int) error {
-	if ctx.Done() == nil {
-		return syscall.Flock(fd, syscall.LOCK_EX)
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		}
-	}
+	return b, changed, nil
 }
 
 // ReconcileKey resolves a per-key binding, allowing the caller to replace it.
@@ -355,43 +289,21 @@ func (s *Store) updateKey(ctx context.Context, group, key string, update func(ke
 	if key == "" {
 		return errors.New("key is required")
 	}
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return err
-	}
-	groupKey := hashID("group", group)
-	lock, err := os.OpenFile(filepath.Join(s.dir, "group-"+groupKey+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err := lockGroup(ctx, int(lock.Fd())); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	path := filepath.Join(s.dir, "group-"+groupKey+".json")
-	doc := groupBindings{Threads: map[string]Binding{}, Sessions: map[string]sessionBinding{}, Keys: map[string]keyBinding{}}
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		if json.Unmarshal(raw, &doc) != nil || doc.Threads == nil || doc.Sessions == nil {
-			return errors.New("invalid affinity group")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if doc.Keys == nil {
-		doc.Keys = map[string]keyBinding{}
-	}
-	id := hashID("key", key)
-	old, found := doc.Keys[id]
-	next, err := update(old, found)
-	if err != nil {
-		return err
-	}
-	if next != old {
-		doc.Keys[id] = next
-		return writeGroup(s.dir, path, doc)
-	}
-	return nil
+	id := hashID("key", hashID("group", group)+hashID("key", key))
+	return s.withStore(func(db *state.Store) error {
+		return db.Update(ctx, "affinity-key", id, func(raw []byte) ([]byte, error) {
+			var old keyBinding
+			found := raw != nil
+			if found && json.Unmarshal(raw, &old) != nil {
+				return nil, errors.New("invalid affinity key")
+			}
+			next, err := update(old, found)
+			if err != nil || next == old {
+				return raw, err
+			}
+			return json.Marshal(next)
+		})
+	})
 }
 
 // QuotaRejection persists an upstream exhaustion independently of key bindings.
@@ -402,55 +314,42 @@ type QuotaRejection struct {
 }
 
 func (s *Store) Quota(ctx context.Context, name string, update func(*QuotaRejection) (*QuotaRejection, error)) (*QuotaRejection, error) {
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return nil, err
-	}
-	id := hashID("quota", name)
-	lock, err := os.OpenFile(filepath.Join(s.dir, "quota-"+id+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	if err := lockGroup(ctx, int(lock.Fd())); err != nil {
-		return nil, err
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	path := filepath.Join(s.dir, "quota-"+id+".json")
-	var old *QuotaRejection
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		var value QuotaRejection
-		if json.Unmarshal(raw, &value) != nil || value.Until.IsZero() {
-			return nil, errors.New("invalid quota rejection")
-		}
-		old = &value
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	next, err := update(old)
-	if err != nil {
-		return nil, err
-	}
-	if next == nil {
-		if old != nil {
-			if err := os.Remove(path); err != nil {
-				return nil, err
+	var result *QuotaRejection
+	err := s.withStore(func(db *state.Store) error {
+		return db.Update(ctx, "affinity-quota", hashID("quota", name), func(raw []byte) ([]byte, error) {
+			var old *QuotaRejection
+			if raw != nil && (json.Unmarshal(raw, &old) != nil || old == nil) {
+				return nil, errors.New("invalid quota rejection")
 			}
-			d, err := os.Open(s.dir)
+			next, err := update(old)
 			if err != nil {
 				return nil, err
 			}
-			defer d.Close()
-			if err := d.Sync(); err != nil {
-				return nil, err
+			result = next
+			if next == nil {
+				return nil, nil
 			}
+			if old != nil && *next == *old {
+				return raw, nil
+			}
+			return json.Marshal(next)
+		})
+	})
+	return result, err
+}
+
+// ReadQuota observes the last shared rejection without taking a write lock.
+func (s *Store) ReadQuota(ctx context.Context, name string) (*QuotaRejection, error) {
+	var old *QuotaRejection
+	err := s.withStore(func(db *state.Store) error {
+		raw, err := db.Get(ctx, "affinity-quota", hashID("quota", name))
+		if err != nil || raw == nil {
+			return err
 		}
-		return nil, nil
-	}
-	if old == nil || *next != *old {
-		if err := writeJSON(s.dir, path, next); err != nil {
-			return nil, err
+		if json.Unmarshal(raw, &old) != nil || old == nil {
+			return errors.New("invalid quota rejection")
 		}
-	}
-	return next, nil
+		return nil
+	})
+	return old, err
 }

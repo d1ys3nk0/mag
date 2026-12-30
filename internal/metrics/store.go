@@ -1,23 +1,22 @@
 package metrics
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/contextusage"
 	"github.com/d1ys3nk0/mag/internal/history"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 type Identity struct {
@@ -116,11 +115,6 @@ func (t *totals) merge(other totals) {
 	t.FirstToken.merge(other.FirstToken)
 }
 
-type record struct {
-	Series series
-	Totals totals
-}
-
 type subscriptionSeries struct{ Group, Subscription string }
 type subscriptionRecord struct {
 	Series   subscriptionSeries
@@ -129,172 +123,138 @@ type subscriptionRecord struct {
 }
 
 type Store struct {
-	mu            sync.Mutex
-	lock          *os.File
-	dir           string
-	values        map[series]totals
-	subscriptions map[subscriptionSeries]subscriptionRecord
-	failures      uint64
-	blocked       bool
-	dirty         bool
+	db       *state.Store
+	ownsDB   bool
+	failures atomic.Uint64
 }
 
 func Open(dir string) (*Store, error) {
-	lock, err := os.OpenFile(filepath.Join(dir, "metrics.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	db, err := state.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("usage statistics writer locked: %w", err)
-	}
-	store := &Store{dir: dir, lock: lock, values: make(map[series]totals), subscriptions: make(map[subscriptionSeries]subscriptionRecord)}
-	raw, err := os.ReadFile(filepath.Join(dir, "usage-totals.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return store, nil
-	}
+	s, err := FromStore(db)
 	if err != nil {
-		lock.Close()
+		db.Close()
 		return nil, err
 	}
-	var snapshot struct {
-		Version       int
-		Records       []record
-		Subscriptions []subscriptionRecord
+	s.ownsDB = true
+	return s, nil
+}
+
+func FromStore(db *state.Store) (*Store, error) {
+	if err := db.Init(context.Background(),
+		`CREATE TABLE IF NOT EXISTS mag_usage_totals (kind TEXT NOT NULL, series TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind,series))`,
+	); err != nil {
+		return nil, err
 	}
-	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Version != 1 {
-		lock.Close()
-		return nil, errors.New("invalid or unsupported usage totals")
-	}
-	for _, row := range snapshot.Records {
-		if _, exists := store.values[row.Series]; exists {
-			lock.Close()
-			return nil, errors.New("duplicate usage totals")
-		}
-		store.values[row.Series] = row.Totals
-	}
-	for _, row := range snapshot.Subscriptions {
-		if _, exists := store.subscriptions[row.Series]; exists {
-			lock.Close()
-			return nil, errors.New("duplicate subscription totals")
-		}
-		store.subscriptions[row.Series] = row
-	}
-	return store, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.blocked = true
-	var err error
-	if s.dirty {
-		err = s.save()
+	if s.ownsDB {
+		return s.db.Close()
 	}
-	return errors.Join(err, s.lock.Close())
+	return nil
+}
+
+// updateTotal locks the row even on first use. Key and subscription totals
+// commit together in the caller's transaction.
+func updateTotal[T any](s *Store, tx *sql.Tx, kind string, labels any, update func(*T)) error {
+	key, err := json.Marshal(labels)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(state.Bind(s.db.Postgres, `INSERT INTO mag_usage_totals (kind,series,data) VALUES(?,?,'{}')
+  ON CONFLICT(kind,series) DO UPDATE SET data=mag_usage_totals.data`), kind, string(key)); err != nil {
+		return err
+	}
+	var raw []byte
+	if err := tx.QueryRow(state.Bind(s.db.Postgres, `SELECT data FROM mag_usage_totals WHERE kind=? AND series=?`), kind, string(key)).Scan(&raw); err != nil {
+		return err
+	}
+	var value T
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	update(&value)
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(state.Bind(s.db.Postgres, `UPDATE mag_usage_totals SET data=? WHERE kind=? AND series=?`), string(data), kind, string(key))
+	return err
 }
 
 func (s *Store) Record(e Event) error {
-	if e.KeyID == "" {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.blocked {
-		return errors.New("usage totals writer unavailable")
-	}
-	k := series{Identity: e.Identity, Model: e.Model, Transport: e.Transport, Outcome: e.Outcome, Connection: e.Connection,
-		Group: e.Group, ServiceName: e.ServiceName, Operation: e.Operation, Status: e.Status}
-	next := s.values[k]
-	next.Requests++
-	next.Tokens = maps.Clone(next.Tokens)
-	if e.Usage == nil && (len(e.Unknown) != 0 || (e.Operation == "" && !e.Connection)) {
-		next.Missing++
-	}
-	if next.Tokens == nil && e.Usage != nil {
-		next.Tokens = make(map[string]uint64)
-	}
-	for kind, count := range e.Usage {
-		next.Tokens[kind] += count
-	}
-	next.Consumption = maps.Clone(next.Consumption)
-	next.Unknown = maps.Clone(next.Unknown)
-	next.BytesIn += e.BytesIn
-	next.BytesOut += e.BytesOut
-	for unit, value := range e.Consumption {
-		if next.Consumption == nil {
-			next.Consumption = make(map[string]float64)
-		}
-		next.Consumption[unit] += value
-	}
-	for _, unit := range e.Unknown {
-		if next.Unknown == nil {
-			next.Unknown = make(map[string]uint64)
-		}
-		next.Unknown[unit]++
-	}
-	next.Duration.add(e.Duration.Seconds())
-	if e.FirstToken > 0 {
-		next.FirstToken.add(e.FirstToken.Seconds())
-	}
-	s.values[k] = next
-	if !e.Connection && e.Group != "" && e.Subscription != "" {
-		key := subscriptionSeries{e.Group, e.Subscription}
-		row := s.subscriptions[key]
-		row.Series = key
-		row.Requests++
-		if row.Tokens == nil {
-			row.Tokens = make(map[string]uint64)
-		}
-		for _, kind := range []string{"input", "output", "cached_input", "reasoning"} {
-			if n, ok := e.Usage[kind]; ok {
-				row.Tokens[kind] += n
-			}
-		}
-		s.subscriptions[key] = row
-	}
-	err := s.save()
-	s.dirty = err != nil
-	if s.dirty {
-		s.failures++
+	err := s.record(e)
+	if err != nil {
+		s.failures.Add(1)
 	}
 	return err
 }
 
-func (s *Store) save() error {
-	snapshot := struct {
-		Version       int
-		Records       []record
-		Subscriptions []subscriptionRecord
-	}{Version: 1, Records: make([]record, 0, len(s.values))}
-	for k, v := range s.values {
-		snapshot.Records = append(snapshot.Records, record{k, v})
+func (s *Store) record(e Event) error {
+	if e.KeyID == "" {
+		return nil
 	}
-	for _, row := range s.subscriptions {
-		snapshot.Subscriptions = append(snapshot.Subscriptions, row)
-	}
-	f, err := os.CreateTemp(s.dir, ".usage-totals-*")
+	tx, err := s.db.DB.Begin()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(snapshot)
-	if err == nil {
-		err = f.Sync()
-	}
-	err = errors.Join(err, f.Close())
-	if err != nil {
+	defer tx.Rollback()
+	k := series{Identity: e.Identity, Model: e.Model, Transport: e.Transport, Outcome: e.Outcome, Connection: e.Connection,
+		Group: e.Group, ServiceName: e.ServiceName, Operation: e.Operation, Status: e.Status}
+	if err := updateTotal(s, tx, "key", k, func(next *totals) {
+		next.Requests++
+		if e.Usage == nil && (len(e.Unknown) != 0 || (e.Operation == "" && !e.Connection)) {
+			next.Missing++
+		}
+		if next.Tokens == nil && e.Usage != nil {
+			next.Tokens = make(map[string]uint64)
+		}
+		for kind, count := range e.Usage {
+			next.Tokens[kind] += count
+		}
+		next.BytesIn += e.BytesIn
+		next.BytesOut += e.BytesOut
+		for unit, value := range e.Consumption {
+			if next.Consumption == nil {
+				next.Consumption = make(map[string]float64)
+			}
+			next.Consumption[unit] += value
+		}
+		for _, unit := range e.Unknown {
+			if next.Unknown == nil {
+				next.Unknown = make(map[string]uint64)
+			}
+			next.Unknown[unit]++
+		}
+		next.Duration.add(e.Duration.Seconds())
+		if e.FirstToken > 0 {
+			next.FirstToken.add(e.FirstToken.Seconds())
+		}
+	}); err != nil {
 		return err
 	}
-	dir, err := os.Open(s.dir)
-	if err != nil {
-		return err
+	if !e.Connection && e.Group != "" && e.Subscription != "" {
+		key := subscriptionSeries{e.Group, e.Subscription}
+		if err := updateTotal(s, tx, "subscription", key, func(row *subscriptionRecord) {
+			row.Series = key
+			row.Requests++
+			if row.Tokens == nil {
+				row.Tokens = make(map[string]uint64)
+			}
+			for _, kind := range []string{"input", "output", "cached_input", "reasoning"} {
+				if n, ok := e.Usage[kind]; ok {
+					row.Tokens[kind] += n
+				}
+			}
+		}); err != nil {
+			return err
+		}
 	}
-	defer dir.Close()
-	if err := os.Rename(f.Name(), filepath.Join(s.dir, "usage-totals.json")); err != nil {
-		return err
-	}
-	return dir.Sync()
+	return tx.Commit()
 }
 
 func (s *Store) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
@@ -303,15 +263,11 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Store) write(w io.Writer) {
-	s.mu.Lock()
-	values := maps.Clone(s.values)
-	failures := s.failures
-	subscriptions := make([]subscriptionRecord, 0, len(s.subscriptions))
-	for _, row := range s.subscriptions {
-		row.Tokens = maps.Clone(row.Tokens)
-		subscriptions = append(subscriptions, row)
+	values, subscriptions, err := s.snapshot()
+	if err != nil {
+		s.failures.Add(1)
 	}
-	s.mu.Unlock()
+	failures := s.failures.Load()
 	owners := make(map[series]totals)
 	var out strings.Builder
 	for k, v := range values {
@@ -347,6 +303,45 @@ func (s *Store) write(w io.Writer) {
 	fmt.Fprintln(w, "# TYPE mag_usage_persistence_errors_total counter")
 	sample(w, "mag_usage_persistence_errors_total", strconv.FormatUint(failures, 10), nil)
 	_, _ = io.WriteString(w, out.String())
+}
+
+func (s *Store) snapshot() (map[series]totals, []subscriptionRecord, error) {
+	rows, err := s.db.DB.Query(`SELECT kind,series,data FROM mag_usage_totals`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	values := map[series]totals{}
+	var subscriptions []subscriptionRecord
+	for rows.Next() {
+		var kind string
+		var labels, data []byte
+		if err := rows.Scan(&kind, &labels, &data); err != nil {
+			return nil, nil, err
+		}
+		switch kind {
+		case "key":
+			var k series
+			var value totals
+			if err := json.Unmarshal(labels, &k); err != nil {
+				return nil, nil, err
+			}
+			if err := json.Unmarshal(data, &value); err != nil {
+				return nil, nil, err
+			}
+			values[k] = value
+		case "subscription":
+			var row subscriptionRecord
+			if err := json.Unmarshal(data, &row); err != nil {
+				return nil, nil, err
+			}
+			subscriptions = append(subscriptions, row)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return values, subscriptions, nil
 }
 
 func writeTotals(w io.Writer, prefix string, k series, t totals) {

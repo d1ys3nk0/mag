@@ -1,132 +1,83 @@
 package history
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db       *sql.DB
+	postgres bool
+	ownsDB   bool
+}
 
 func Open(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, "usage-sessions.sqlite")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	db, err := state.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err = f.Chmod(0600); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err = f.Close(); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path)
+	s, err := FromStore(db)
 	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(last_activity); CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, key_id TEXT NOT NULL); CREATE INDEX IF NOT EXISTS seen_key ON seen(key_id); CREATE TABLE IF NOT EXISTS aggregates (id TEXT PRIMARY KEY, anonymous INTEGER NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS aggregates_anonymous ON aggregates(anonymous); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, alias TEXT NOT NULL)`); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if err = migrateStarted(db); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &Store{db}, nil
+	s.ownsDB = true
+	return s, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
 
-// migrateStarted adds a numeric time index while preserving existing session rows.
-func migrateStarted(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
+func FromStore(db *state.Store) (*Store, error) {
+	s := &Store{db: db.DB, postgres: db.Postgres}
+	if err := db.Init(context.Background(),
+		`CREATE TABLE IF NOT EXISTS mag_history_sessions (id TEXT PRIMARY KEY, last_activity BIGINT NOT NULL, data TEXT NOT NULL, started_ns BIGINT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS mag_history_activity ON mag_history_sessions(last_activity)`,
+		`CREATE INDEX IF NOT EXISTS mag_history_started ON mag_history_sessions(started_ns)`,
+		`CREATE INDEX IF NOT EXISTS mag_history_session_key ON mag_history_sessions((`+s.jsonText("key_id")+`))`,
+		`CREATE INDEX IF NOT EXISTS mag_history_session_group ON mag_history_sessions((`+s.jsonText("group")+`))`,
+		`CREATE TABLE IF NOT EXISTS mag_history_seen (id TEXT PRIMARY KEY, key_id TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS mag_history_seen_key ON mag_history_seen(key_id)`,
+		`CREATE TABLE IF NOT EXISTS mag_history_aggregates (id TEXT PRIMARY KEY, anonymous BOOLEAN NOT NULL, data TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS mag_history_anonymous ON mag_history_aggregates(anonymous)`,
+		`CREATE TABLE IF NOT EXISTS mag_history_keys (id TEXT PRIMARY KEY, alias TEXT NOT NULL)`,
+	); err != nil {
+		return nil, err
 	}
-	defer tx.Rollback()
-	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS history_meta (id INTEGER PRIMARY KEY); INSERT INTO history_meta(id) VALUES(1) ON CONFLICT(id) DO UPDATE SET id=id`); err != nil {
-		return err
-	}
-	rows, err := tx.Query(`PRAGMA table_info(sessions)`)
-	if err != nil {
-		return err
-	}
-	found := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, typ string
-		var dflt any
-		if err = rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "started_ns" {
-			found = true
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if !found {
-		if _, err = tx.Exec(`ALTER TABLE sessions ADD COLUMN started_ns INTEGER`); err != nil {
-			return err
-		}
-		rows, err = tx.Query(`SELECT id,data FROM sessions`)
-		if err != nil {
-			return err
-		}
-		type item struct {
-			id    string
-			start int64
-		}
-		var items []item
-		for rows.Next() {
-			var i item
-			var raw []byte
-			var v Session
-			if err = rows.Scan(&i.id, &raw); err != nil {
-				rows.Close()
-				return err
-			}
-			if err = json.Unmarshal(raw, &v); err != nil {
-				rows.Close()
-				return err
-			}
-			i.start = v.Started.UnixNano()
-			items = append(items, i)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, i := range items {
-			if _, err = tx.Exec(`UPDATE sessions SET started_ns=? WHERE id=?`, i.start, i.id); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS sessions_started ON sessions(started_ns); CREATE INDEX IF NOT EXISTS sessions_key ON sessions(json_extract(data,'$.key_id')); CREATE INDEX IF NOT EXISTS sessions_group ON sessions(json_extract(data,'$.group'))`); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s, nil
 }
+
+func (s *Store) Close() error {
+	if s.ownsDB {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *Store) bind(query string) string { return state.Bind(s.postgres, query) }
+
+func (s *Store) jsonText(field string) string {
+	if s.postgres {
+		return "(data::jsonb ->> '" + field + "')"
+	}
+	return "json_extract(data,'$." + field + "')"
+}
+
+func (s *Store) jsonNumber(field string) string {
+	expr := s.jsonText(field)
+	if s.postgres {
+		expr = "CAST(" + expr + " AS NUMERIC)"
+	}
+	return "COALESCE(" + expr + ",0)"
+}
+
 func id(parts ...string) string {
 	h := sha256.New()
 	for _, p := range parts {
@@ -145,17 +96,17 @@ func (s *Store) Record(e Event) error {
 	}
 	defer tx.Rollback()
 	if e.KeyAlias != "" {
-		if _, err = tx.Exec(`INSERT INTO keys(id,alias) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, e.KeyID, e.KeyAlias); err != nil {
+		if _, err = tx.Exec(s.bind(`INSERT INTO mag_history_keys(id,alias) VALUES(?,?) ON CONFLICT(id) DO NOTHING`), e.KeyID, e.KeyAlias); err != nil {
 			return err
 		}
 	}
 	aid := id(e.KeyID, e.Group, e.Model, fmt.Sprint(e.ChatID == ""))
-	if _, err = tx.Exec(`INSERT INTO aggregates(id,anonymous,data) VALUES(?, ?, '{}') ON CONFLICT(id) DO UPDATE SET data=data`, aid, e.ChatID == ""); err != nil {
+	if _, err = tx.Exec(s.bind(`INSERT INTO mag_history_aggregates(id,anonymous,data) VALUES(?, ?, '{}') ON CONFLICT(id) DO UPDATE SET data=mag_history_aggregates.data`), aid, e.ChatID == ""); err != nil {
 		return err
 	}
 	var raw []byte
 	var agg Aggregate
-	if err = tx.QueryRow(`SELECT data FROM aggregates WHERE id=?`, aid).Scan(&raw); err != nil {
+	if err = tx.QueryRow(s.bind(`SELECT data FROM mag_history_aggregates WHERE id=?`), aid).Scan(&raw); err != nil {
 		return err
 	}
 	if err = json.Unmarshal(raw, &agg); err != nil {
@@ -183,18 +134,22 @@ func (s *Store) Record(e Event) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE aggregates SET data=? WHERE id=?`, raw, aid); err != nil {
+	if _, err = tx.Exec(s.bind(`UPDATE mag_history_aggregates SET data=? WHERE id=?`), string(raw), aid); err != nil {
 		return err
 	}
 	if e.ChatID == "" {
 		return tx.Commit()
 	}
 	sid := id(e.KeyID, e.Group, e.ChatID)
-	if _, err = tx.Exec(`INSERT INTO seen(id,key_id) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, sid, e.KeyID); err != nil {
+	if _, err = tx.Exec(s.bind(`INSERT INTO mag_history_seen(id,key_id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET key_id=mag_history_seen.key_id`), sid, e.KeyID); err != nil {
 		return err
 	}
 	var v Session
-	err = tx.QueryRow(`SELECT data FROM sessions WHERE id=?`, sid).Scan(&raw)
+	query := `SELECT data FROM mag_history_sessions WHERE id=?`
+	if s.postgres {
+		query += " FOR UPDATE"
+	}
+	err = tx.QueryRow(s.bind(query), sid).Scan(&raw)
 	isNew := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !isNew {
 		return err
@@ -277,7 +232,7 @@ func (s *Store) Record(e Event) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO sessions(id,last_activity,data,started_ns) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_activity=excluded.last_activity,data=excluded.data,started_ns=excluded.started_ns`, sid, v.LastActivity.UnixNano(), raw, v.Started.UnixNano()); err != nil {
+	if _, err = tx.Exec(s.bind(`INSERT INTO mag_history_sessions(id,last_activity,data,started_ns) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_activity=excluded.last_activity,data=excluded.data,started_ns=excluded.started_ns`), sid, v.LastActivity.UnixNano(), string(raw), v.Started.UnixNano()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -290,14 +245,14 @@ func add(dst, src map[string]uint64) {
 	}
 }
 func (s *Store) Prune(before time.Time) error {
-	_, err := s.db.Exec(`DELETE FROM sessions WHERE last_activity < ?`, before.UnixNano())
+	_, err := s.db.Exec(s.bind(`DELETE FROM mag_history_sessions WHERE last_activity < ?`), before.UnixNano())
 	return err
 }
 func (s *Store) Snapshot() (Snapshot, error) {
 	var out Snapshot
 	out.SessionsByKey = map[string]uint64{}
 	out.Keys = map[string]string{}
-	keyRows, err := s.db.Query(`SELECT id,alias FROM keys`)
+	keyRows, err := s.db.Query(`SELECT id,alias FROM mag_history_keys`)
 	if err != nil {
 		return out, err
 	}
@@ -314,7 +269,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return out, err
 	}
-	rows, err := s.db.Query(`SELECT key_id,COUNT(*) FROM seen GROUP BY key_id`)
+	rows, err := s.db.Query(`SELECT key_id,COUNT(*) FROM mag_history_seen GROUP BY key_id`)
 	if err != nil {
 		return out, err
 	}
@@ -333,7 +288,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return out, err
 	}
-	rows, err = s.db.Query(`SELECT data FROM aggregates WHERE anonymous=1 ORDER BY id`)
+	rows, err = s.db.Query(`SELECT data FROM mag_history_aggregates WHERE anonymous=TRUE ORDER BY id`)
 	if err != nil {
 		return out, err
 	}
@@ -354,7 +309,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 func (s *Store) Detail(id string) (*Session, error) {
 	var raw []byte
 	var v Session
-	if err := s.db.QueryRow(`SELECT data FROM sessions WHERE id=?`, id).Scan(&raw); err != nil {
+	if err := s.db.QueryRow(s.bind(`SELECT data FROM mag_history_sessions WHERE id=?`), id).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -367,17 +322,21 @@ func (s *Store) Detail(id string) (*Session, error) {
 }
 
 // sessionFilter builds only fixed SQL fragments; all user values remain parameters.
-func sessionFilter(o ListOptions) (string, []any) {
+func (s *Store) sessionFilter(o ListOptions) (string, []any) {
 	parts := []string{"1=1"}
 	var args []any
-	for _, v := range []struct{ value, expr string }{{o.KeyID, "json_extract(data,'$.key_id')"}, {o.Group, "json_extract(data,'$.group')"}} {
+	for _, v := range []struct{ value, expr string }{{o.KeyID, s.jsonText("key_id")}, {o.Group, s.jsonText("group")}} {
 		if v.value != "" {
 			parts = append(parts, v.expr+" = ?")
 			args = append(args, v.value)
 		}
 	}
 	if o.Model != "" {
-		parts = append(parts, "EXISTS (SELECT 1 FROM json_each(sessions.data, '$.models') WHERE value = ?)")
+		expr := "EXISTS (SELECT 1 FROM json_each(mag_history_sessions.data, '$.models') WHERE value = ?)"
+		if s.postgres {
+			expr = "EXISTS (SELECT 1 FROM jsonb_array_elements_text(NULLIF(mag_history_sessions.data::jsonb -> 'models','null'::jsonb)) WHERE value = ?)"
+		}
+		parts = append(parts, expr)
 		args = append(args, o.Model)
 	}
 	if !o.Since.IsZero() {
@@ -392,8 +351,8 @@ func sessionFilter(o ListOptions) (string, []any) {
 }
 func (s *Store) List(o ListOptions) (Page, error) {
 	p := Page{Sessions: []Session{}}
-	where, args := sessionFilter(o)
-	sortExpr := map[string]string{"started": "started_ns", "last_activity": "last_activity", "first_input": "coalesce(json_extract(data,'$.first_input'),0)", "total_tokens": "coalesce(json_extract(data,'$.total_tokens'),0)", "title": "json_extract(data,'$.title')", "key_id": "json_extract(data,'$.key_id')"}[o.Sort]
+	where, args := s.sessionFilter(o)
+	sortExpr := map[string]string{"started": "started_ns", "last_activity": "last_activity", "first_input": s.jsonNumber("first_input"), "total_tokens": s.jsonNumber("total_tokens"), "title": s.jsonText("title"), "key_id": "json_extract(data,'$.key_id')"}[o.Sort]
 	if sortExpr == "" {
 		sortExpr = "last_activity"
 	}
@@ -412,11 +371,11 @@ func (s *Store) List(o ListOptions) (Page, error) {
 		o.Limit = 500
 	}
 	if o.Search == "" {
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE `+where, args...).Scan(&p.Total); err != nil {
+		if err := s.db.QueryRow(s.bind(`SELECT COUNT(*) FROM mag_history_sessions WHERE `+where), args...).Scan(&p.Total); err != nil {
 			return p, err
 		}
 		params := append(append([]any{}, args...), o.Limit, o.Offset)
-		rows, err := s.db.Query(`SELECT data FROM sessions WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`, params...)
+		rows, err := s.db.Query(s.bind(`SELECT data FROM mag_history_sessions WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`), params...)
 		if err != nil {
 			return p, err
 		}
@@ -436,7 +395,7 @@ func (s *Store) List(o ListOptions) (Page, error) {
 	}
 	// Go's Unicode case folding matches the original search contract. Fetch only
 	// ordered identifiers and titles when searching; load payloads for one page.
-	rows, err := s.db.Query(`SELECT id,json_extract(data,'$.title') FROM sessions WHERE `+where+` ORDER BY `+order, args...)
+	rows, err := s.db.Query(s.bind(`SELECT id,`+s.jsonText("title")+` FROM mag_history_sessions WHERE `+where+` ORDER BY `+order), args...)
 	if err != nil {
 		return p, err
 	}
@@ -471,8 +430,8 @@ func (s *Store) List(o ListOptions) (Page, error) {
 	return p, nil
 }
 func (s *Store) Summary(o SummaryOptions) (Summary, error) {
-	where, args := sessionFilter(ListOptions{KeyID: o.KeyID, Group: o.Group, Model: o.Model, Since: o.Since, Until: o.Until})
-	rows, err := s.db.Query(`SELECT json_extract(data,'$.key_id'),json_extract(data,'$.context') FROM sessions WHERE `+where, args...)
+	where, args := s.sessionFilter(ListOptions{KeyID: o.KeyID, Group: o.Group, Model: o.Model, Since: o.Since, Until: o.Until})
+	rows, err := s.db.Query(s.bind(`SELECT `+s.jsonText("key_id")+`,`+s.jsonText("context")+` FROM mag_history_sessions WHERE `+where), args...)
 	var result Summary
 	services := map[string][]int64{}
 	mcps := map[string][]int64{}

@@ -2,11 +2,11 @@ package history
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -125,7 +125,7 @@ func TestUncertainCohortAndKnownUsage(t *testing.T) {
 	if sum.UnknownStart != 1 || sum.Diagnosed != 0 || sum.Uncertain.Diagnosed != 1 || sum.Uncertain.Overloaded != 1 {
 		t.Fatalf("summary: %+v", sum)
 	}
-	info, err := os.Stat(filepath.Join(dir, "usage-sessions.sqlite"))
+	info, err := os.Stat(filepath.Join(dir, "mag.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,29 +209,54 @@ func TestCacheShareRequiresAllRequestsToReportCachedInput(t *testing.T) {
 	}
 }
 
-func TestExistingSessionsMigrateForTimeFiltering(t *testing.T) {
-	dir := t.TempDir()
-	db, err := sql.Open("sqlite", filepath.Join(dir, "usage-sessions.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL, data BLOB NOT NULL); INSERT INTO sessions VALUES ('old',1,?)`, []byte(`{"id":"old","key_id":"k","group":"g","title":"old","models":["m"],"started":"2026-01-02T00:00:00Z","last_activity":"2026-01-02T00:00:00Z","usage":{}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	p, err := s.List(ListOptions{Since: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Model: "m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Total != 1 || p.Sessions[0].ID != "old" {
-		t.Fatalf("migrated page: %+v", p)
+func TestConcurrentHistory(t *testing.T) {
+	for _, backend := range []string{"SQLite", "PostgreSQL"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "PostgreSQL" {
+				dsn = os.Getenv("MAG_TEST_DATABASE_URL")
+				if dsn == "" {
+					t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+				}
+			}
+			t.Setenv("MAG_DATABASE_URL", dsn)
+			dir := t.TempDir()
+			stores := make([]*Store, 2)
+			for i := range stores {
+				s, err := Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				stores[i] = s
+			}
+			start := time.Now()
+			key := dir
+			var writers sync.WaitGroup
+			for i := range 32 {
+				writers.Go(func() {
+					model := "first"
+					if i%2 == 1 {
+						model = "second"
+					}
+					if err := stores[i%len(stores)].Record(Event{KeyID: key, Group: "group", ChatID: "chat", Model: model, Started: start, Usage: map[string]uint64{"input_tokens": 2, "output_tokens": 1}}); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			writers.Wait()
+			page, err := stores[1].List(ListOptions{KeyID: key, Group: "group", Model: "first", Since: start.Add(-time.Second), Sort: "total_tokens", Search: "session"})
+			if err != nil || page.Total != 1 || len(page.Sessions) != 1 {
+				t.Fatalf("shared history page: %+v, %v", page, err)
+			}
+			session := page.Sessions[0]
+			if session.Requests != 32 || session.TotalTokens != 96 || session.ModelRequests["first"] != 16 || session.ModelRequests["second"] != 16 {
+				t.Fatalf("incorrect shared history totals: %+v", session)
+			}
+			snapshot, err := stores[0].Snapshot()
+			if err != nil || snapshot.SessionsByKey[key] != 1 {
+				t.Fatalf("shared lifetime session count: %d, %v", snapshot.SessionsByKey[key], err)
+			}
+		})
 	}
 }

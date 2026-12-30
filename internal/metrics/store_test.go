@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -105,5 +107,49 @@ func TestCompletedMeasurementGaugesChangeAfterLateReconciliation(t *testing.T) {
 	}
 	if strings.Contains(after.String(), "_completed_consumption_unknown{") || strings.Contains(after.String(), "_completed_consumption_unknown_total") {
 		t.Errorf("resolved gap retained in scrape: %s", after.String())
+	}
+}
+
+func TestConcurrentTotals(t *testing.T) {
+	for _, backend := range []string{"SQLite", "PostgreSQL"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "PostgreSQL" {
+				dsn = os.Getenv("MAG_TEST_DATABASE_URL")
+				if dsn == "" {
+					t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+				}
+			}
+			t.Setenv("MAG_DATABASE_URL", dsn)
+			dir := t.TempDir()
+			stores := make([]*Store, 2)
+			for i := range stores {
+				s, err := Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				stores[i] = s
+			}
+			var writers sync.WaitGroup
+			for i := range 32 {
+				writers.Go(func() {
+					if err := stores[i%len(stores)].Record(Event{Identity: Identity{KeyID: dir}, Group: dir, Subscription: "main", Usage: map[string]uint64{"input": 3}}); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			writers.Wait()
+			for _, s := range stores {
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+				body := w.Body.String()
+				if !strings.Contains(body, `mag_subscription_requests_total{group="`+dir+`",subscription="main"} 32`) ||
+					!strings.Contains(body, `mag_subscription_tokens_total{group="`+dir+`",subscription="main",token_kind="input"} 96`) ||
+					!strings.Contains(body, `mag_key_requests_total{group="`+dir+`",identity="legacy",key_alias="",key_id="`+dir+`",model="",outcome="",owner_id="",transport=""} 32`) {
+					t.Fatalf("incorrect shared request totals: %s", body)
+				}
+			}
+		})
 	}
 }
