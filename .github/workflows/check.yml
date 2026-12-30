@@ -38,7 +38,7 @@ jobs:
           args: release --snapshot --clean
       - name: Check release contents
         run: |
-          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
+          for target in linux_amd64 linux_arm64; do
             archive=(dist/mag_*_"$target".tar.gz)
             for file in mag LICENSE README.md; do
               tar tzf "${archive[0]}" | grep -Fx "$file"

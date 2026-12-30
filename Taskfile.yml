@@ -14,7 +14,7 @@ tasks:
       - go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - go run github.com/zricethezav/gitleaks/v8@v8.30.0 git --redact --no-banner .
   snapshot:
-    desc: Build local macOS and Linux release archives
+    desc: Build Linux release archives
     cmds:
       - goreleaser release --snapshot --clean
   go:install:

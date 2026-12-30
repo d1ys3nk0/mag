@@ -8,7 +8,7 @@ task go:install
 task snapshot
 ```
 
-The check task verifies formatting, module consistency, vet, race-enabled tests, Staticcheck, known vulnerabilities and committed secrets. Snapshot builds require GoReleaser v2 and produce macOS and Linux archives for amd64 and arm64 in `dist/`. The release workflow checks a semantic version tag before publishing.
+The check task verifies formatting, module consistency, vet, race-enabled tests, Staticcheck, known vulnerabilities and committed secrets. Snapshot builds require GoReleaser v2 and produce Linux archives for amd64 and arm64 in `dist/`. The release workflow checks a semantic version tag before publishing.
 
 ## Verification
 

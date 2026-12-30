@@ -4,7 +4,7 @@ MAG serves chat, embeddings and speech-to-text through group-scoped OpenAI-compa
 
 ## Configure and run
 
-Build with Go 1.27.5 and install the official Codex CLI for device or browser sign-in.
+MAG supports Linux on amd64 and arm64. Build with Go 1.27.5 and install the official Codex CLI for device or browser sign-in.
 
 ```sh
 go install ./cmd/mag
@@ -304,7 +304,7 @@ Every client request requires a scoped MAG key for its URL group. To upgrade an 
 
 The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
 
-`MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, macOS Keychain or Linux Secret Service stores an encryption key per subscription. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
+`MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, Linux Secret Service stores an encryption key per subscription; when it is unavailable, MAG falls back to owner-only files. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
 
 ## Upgrade from v0.1.0
 
