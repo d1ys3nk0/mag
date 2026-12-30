@@ -41,6 +41,7 @@ type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }
 type Group struct {
+	Services            map[string]Service  `yaml:"services,omitempty" json:"services,omitempty"`
 	Quota               Quota               `yaml:"quota" json:"quota,omitempty"`
 	ResponsesHTTPCompat *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
 	Subscriptions       []string            `yaml:"subscriptions" json:"subscriptions"`
@@ -170,11 +171,20 @@ func Load(path string) (*Config, error) {
 		if err := group.Quota.validate(); err != nil {
 			return nil, fmt.Errorf("group %q: %w", name, err)
 		}
-		if group.Strategy != "round-robin" {
+		hasModels := len(group.Subscriptions) > 0 || len(group.Upstreams) > 0
+		if group.Strategy != "round-robin" && (hasModels || group.Strategy != "") {
 			return nil, fmt.Errorf("group %q: strategy must be round-robin", name)
 		}
-		if len(group.Subscriptions) == 0 && len(group.Upstreams) == 0 {
-			return nil, fmt.Errorf("group %q: at least one subscription or upstream is required", name)
+		if !hasModels && len(group.Services) == 0 {
+			return nil, fmt.Errorf("group %q: at least one subscription, upstream or service is required", name)
+		}
+		for serviceName, service := range group.Services {
+			if serviceName == "v1" || !groupName.MatchString(serviceName) {
+				return nil, fmt.Errorf("group %q: invalid service name %q", name, serviceName)
+			}
+			if err := service.Validate(); err != nil {
+				return nil, fmt.Errorf("group %q service %q: %w", name, serviceName, err)
+			}
 		}
 		seen := map[string]bool{}
 		provider := ""

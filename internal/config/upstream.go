@@ -211,6 +211,11 @@ func (g Group) validateUpstreams(upstreams map[string]Upstream) error {
 	return nil
 }
 
+type keyReferences struct {
+	Env  yaml.Node `yaml:"api_key_env"`
+	File yaml.Node `yaml:"api_key_file"`
+}
+
 // validateSecretReferences distinguishes omitted references from empty YAML values.
 func validateSecretReferences(root *yaml.Node) error {
 	var refs struct {
@@ -222,10 +227,10 @@ func validateSecretReferences(root *yaml.Node) error {
 			Env  yaml.Node `yaml:"admin_token_env"`
 			File yaml.Node `yaml:"admin_token_file"`
 		} `yaml:"monitoring"`
-		Upstreams map[string]struct {
-			Env  yaml.Node `yaml:"api_key_env"`
-			File yaml.Node `yaml:"api_key_file"`
-		} `yaml:"upstreams"`
+		Upstreams map[string]keyReferences `yaml:"upstreams"`
+		Groups    map[string]struct {
+			Services map[string]keyReferences `yaml:"services"`
+		} `yaml:"groups"`
 	}
 	if err := root.Decode(&refs); err != nil {
 		return fmt.Errorf("config secret references: %w", err)
@@ -248,6 +253,16 @@ func validateSecretReferences(root *yaml.Node) error {
 		}
 		if err := validateReference(sources.File, "api_key_file"); err != nil {
 			return fmt.Errorf("upstream %q: %w", name, err)
+		}
+	}
+	for group, entry := range refs.Groups {
+		for name, sources := range entry.Services {
+			if err := validateReference(sources.Env, "api_key_env"); err != nil {
+				return fmt.Errorf("group %q service %q: %w", group, name, err)
+			}
+			if err := validateReference(sources.File, "api_key_file"); err != nil {
+				return fmt.Errorf("group %q service %q: %w", group, name, err)
+			}
 		}
 	}
 	return nil
