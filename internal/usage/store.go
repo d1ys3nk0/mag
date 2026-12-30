@@ -133,8 +133,6 @@ func Open(ctx context.Context, db *state.Store, cfg config.UsageConfig) (*Store,
 			model TEXT NOT NULL, service TEXT NOT NULL, started_ns BIGINT NOT NULL, status TEXT NOT NULL,
 			expires_ns BIGINT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS mag_usage_legacy_metrics (series TEXT PRIMARY KEY, data TEXT NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS mag_usage_legacy_jobs (service TEXT NOT NULL, owner_id TEXT NOT NULL, key_id TEXT NOT NULL, state TEXT NOT NULL, units TEXT NOT NULL, missing TEXT NOT NULL)`,
-		`CREATE INDEX IF NOT EXISTS mag_usage_legacy_jobs_key ON mag_usage_legacy_jobs(key_id)`,
 		`CREATE INDEX IF NOT EXISTS mag_usage_jobs_user ON mag_usage_jobs(user_id,status,service)`,
 		`CREATE INDEX IF NOT EXISTS mag_usage_jobs_budget ON mag_usage_jobs(budget_id,status,service)`,
 		`CREATE TABLE IF NOT EXISTS mag_usage_calendar (id INTEGER PRIMARY KEY, zone TEXT NOT NULL)`)

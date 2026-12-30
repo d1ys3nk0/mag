@@ -114,13 +114,16 @@ func verifyAsyncUsage(t *testing.T) {
 	if submissions.Load() != 2 || polls.Load() != 7 {
 		t.Fatalf("upstream saw %d submissions and %d polls", submissions.Load(), polls.Load())
 	}
-	report, err := budgets.Report(ctx, first, "daily", time.Now(), nil)
+	report, err := budgets.Report(ctx, first, "lifetime", time.Now(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if report.Usage.Requests != 1 || report.Usage.Units["audio_seconds"] != 4 ||
 		report.Usage.Gaps["audio_seconds"] != 0 || report.RotationUsage.Units["audio_seconds"] != 4 {
 		t.Fatalf("unexpected submission usage: %+v, rotation: %+v", report.Usage, report.RotationUsage)
+	}
+	if report.Historical != nil && report.Historical.Jobs != nil {
+		t.Fatalf("post-activation job appeared in historical totals: %+v", report.Historical.Jobs)
 	}
 }
 
@@ -160,13 +163,20 @@ func TestRunningLegacyJobOccupiesCapacityUntilTerminal(t *testing.T) {
 			}
 			defer db.Close()
 			var submitted atomic.Int32
+			var lateAvailable atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					w.WriteHeader(202)
-					if submitted.Add(1) > 1 {
-						return
+					switch submitted.Add(1) {
+					case 1:
+						fmt.Fprint(w, `{"id":"legacy-job","status":"queued"}`)
+					case 3:
+						fmt.Fprint(w, `{"id":"prior-terminal","status":"completed"}`)
 					}
-					fmt.Fprint(w, `{"id":"legacy-job","status":"queued"}`)
+					return
+				}
+				if r.URL.Path == "/v1/jobs/prior-terminal" && lateAvailable.Load() {
+					fmt.Fprint(w, `{"id":"prior-terminal","status":"completed","duration_seconds":2}`)
 					return
 				}
 				fmt.Fprint(w, `{"id":"legacy-job","status":"completed","duration_seconds":3.5}`)
@@ -193,6 +203,7 @@ func TestRunningLegacyJobOccupiesCapacityUntilTerminal(t *testing.T) {
 			}
 			request(legacy, http.MethodPost, "/v1/jobs", 202)
 			request(legacy, http.MethodPost, "/v1/jobs", 502)
+			request(legacy, http.MethodPost, "/v1/jobs", 202)
 			// A crash can leave the original submission timestamp. Normal legacy
 			// error handling instead wrote zero to indicate an unknown outcome.
 			if _, err := db.DB.ExecContext(ctx, state.Bind(db.Postgres, `UPDATE mag_job_submissions SET since=? WHERE key_id=?`),
@@ -227,10 +238,13 @@ func TestRunningLegacyJobOccupiesCapacityUntilTerminal(t *testing.T) {
 			}
 			defer p.Close()
 			request(p, http.MethodGet, "/v1/jobs/legacy-job", 200)
+			lateAvailable.Store(true)
+			request(p, http.MethodGet, "/v1/jobs/prior-terminal", 200)
 			report, err := budgets.Report(ctx, subject, "lifetime", time.Now(), []string{key})
 			if err != nil || len(report.ActiveJobs) != 1 || report.ActiveJobs[0].Status != "uncertain" ||
 				report.Usage.Units["audio_seconds"] != 0 ||
-				report.Historical == nil || report.Historical.Jobs == nil || report.Historical.Jobs.Units["audio_seconds"] != 3.5 {
+				report.Historical == nil || report.Historical.Jobs == nil || report.Historical.Jobs.Units["audio_seconds"] != 5.5 ||
+				report.Historical.Jobs.Gaps["audio_seconds"] != 0 || report.Historical.Jobs.Requests != 2 {
 				t.Fatalf("legacy terminal result = %+v (%v)", report, err)
 			}
 			if err := budgets.UpdateJob(ctx, report.ActiveJobs[0].ID, "released"); err != nil {

@@ -187,8 +187,8 @@ func (s *Store) lastActivity(ctx context.Context, r *Report, column, id string) 
 	return rows.Err()
 }
 
-// Snapshot the previous ledgers at activation. Their coverage differs from
-// request accounting and some old service events overlap the job ledger.
+// Snapshot the previous gateway metrics at activation. Their coverage differs
+// from request accounting and some old service events overlap the job ledger.
 func (s *Store) initializeCalendar(ctx context.Context) error {
 	_, err := s.calendarZone(ctx, s.db.DB)
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -204,24 +204,15 @@ func (s *Store) initializeCalendar(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, legacy := range []struct{ marker, copy string }{
-			{"schema-usage-v1", `INSERT INTO mag_usage_legacy_metrics(series,data) SELECT series,data FROM mag_usage_totals WHERE kind='key'`},
-			{"schema-jobs-v1", `INSERT INTO mag_usage_legacy_jobs(service,owner_id,key_id,state,units,missing)
-				SELECT service,owner_id,key_id,state,units,missing FROM mag_jobs WHERE state<>''`},
-		} {
-			var exists bool
-			err := tx.QueryRowContext(ctx, s.bind(`SELECT EXISTS (SELECT 1 FROM mag_state WHERE namespace='' AND item_key=?)`),
-				legacy.marker).Scan(&exists)
-			if err != nil {
-				return err
-			}
-			if exists {
-				if _, err := tx.ExecContext(ctx, legacy.copy); err != nil {
-					return err
-				}
-			}
+		var exists bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mag_state
+			WHERE namespace='' AND item_key='schema-usage-v1')`).Scan(&exists)
+		if err != nil || !exists {
+			return err
 		}
-		return nil
+		_, err = tx.ExecContext(ctx, `INSERT INTO mag_usage_legacy_metrics(series,data)
+			SELECT series,data FROM mag_usage_totals WHERE kind='key'`)
+		return err
 	})
 }
 
@@ -306,23 +297,27 @@ func (s *Store) historicalMetrics(ctx context.Context, matches func(string, stri
 }
 
 func (s *Store) historicalJobs(ctx context.Context, matches func(string, string) bool) (*Summary, error) {
-	query := `SELECT service,owner_id,key_id,state,units,missing FROM mag_usage_legacy_jobs`
-	var migrated bool
-	if err := s.db.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mag_state
-		WHERE namespace='' AND item_key='schema-job-usage-legacy-running-v1')`).Scan(&migrated); err != nil {
+	result := newSummary()
+	var ledger, bindings bool
+	if err := s.db.DB.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM mag_state WHERE namespace='' AND item_key='schema-jobs-v1'),
+		EXISTS (SELECT 1 FROM mag_state WHERE namespace='' AND item_key='schema-job-usage-v1')`).Scan(&ledger, &bindings); err != nil {
 		return nil, err
 	}
-	if migrated {
-		query += ` UNION ALL SELECT j.service,j.owner_id,j.key_id,j.state,j.units,j.missing
-			FROM mag_job_usage u JOIN mag_jobs j USING (group_name,service,origin,id)
-			WHERE u.usage_id LIKE 'legacy-%' AND j.state<>''`
+	if !ledger {
+		return result, nil
+	}
+	query := `SELECT j.service,j.owner_id,j.key_id,j.state,j.units,j.missing FROM mag_jobs j WHERE j.state<>''`
+	if bindings {
+		query += ` AND NOT EXISTS (SELECT 1 FROM mag_job_usage u
+			WHERE (u.group_name,u.service,u.origin,u.id)=(j.group_name,j.service,j.origin,j.id)
+			AND u.usage_id NOT LIKE 'legacy-%')`
 	}
 	rows, err := s.db.DB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := newSummary()
 	for rows.Next() {
 		var service, owner, key, status string
 		var units, missing []byte
