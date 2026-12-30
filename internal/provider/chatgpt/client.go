@@ -37,6 +37,8 @@ type credentials struct {
 	AccountID    string `json:"account_id"`
 	AccountEmail string `json:"account_email,omitempty"`
 	Revoked      bool   `json:"revoked,omitempty"`
+	RefreshUntil int64  `json:"refresh_until,omitempty"`
+	RetryAt      int64  `json:"retry_at,omitempty"`
 	Revision     string `json:"revision,omitempty"`
 }
 
@@ -332,7 +334,7 @@ func (c *Client) refresh(ctx context.Context, state credentials) (credentials, e
 		}
 		err := fmt.Errorf("ChatGPT token refresh failed (HTTP %d)", response.StatusCode)
 		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
-			return state, &retryableError{err: err, delay: parseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
+			return state, &retryableError{err: err, safeRetry: response.StatusCode == http.StatusTooManyRequests, delay: parseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 		}
 		return state, err
 	}
@@ -383,8 +385,9 @@ func isPermanentGrantError(body io.Reader) bool {
 }
 
 type retryableError struct {
-	err   error
-	delay time.Duration
+	safeRetry bool
+	err       error
+	delay     time.Duration
 }
 
 func (e *retryableError) Error() string { return e.err.Error() }

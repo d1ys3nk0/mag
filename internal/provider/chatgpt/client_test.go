@@ -372,3 +372,55 @@ func TestNestedPermanentRefreshRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshCommitFailureFencesConsumedGrant(t *testing.T) {
+	t.Setenv("MAG_DATABASE_URL", "")
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stable := databaseStore{db: db, key: "commit-failure"}
+	if err := stable.Save(fixtureStored(time.Now().Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	var exchanged atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		exchanged.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": fixtureJWT(time.Now().Add(time.Hour)), "refresh_token": "rotated"})
+	}))
+	defer upstream.Close()
+	failing := stable
+	failing.beforeUpdate = func(context.Context) error {
+		if exchanged.Load() > 0 {
+			return errors.New("publication unavailable")
+		}
+		return nil
+	}
+	leader := New(failing)
+	leader.tokenURL = upstream.URL
+	if _, _, err := leader.Authorization(t.Context()); err == nil {
+		t.Fatal("uncommitted rotation exposed")
+	}
+	if err := stable.UpdateContext(t.Context(), func(raw []byte) ([]byte, error) {
+		current, err := decodeStored(raw)
+		if err != nil {
+			return nil, err
+		}
+		if current.RefreshUntil == 0 {
+			return nil, errors.New("missing durable marker")
+		}
+		current.RefreshUntil = time.Now().Add(-time.Millisecond).UnixMilli()
+		return json.Marshal(current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer := New(stable)
+	peer.tokenURL = upstream.URL
+	if _, _, err := peer.Authorization(t.Context()); !errors.Is(err, errReauthenticate) {
+		t.Fatalf("peer auth: %v", err)
+	}
+	if exchanged.Load() != 1 {
+		t.Fatalf("token exchanges: %d", exchanged.Load())
+	}
+}
