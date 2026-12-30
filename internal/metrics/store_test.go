@@ -74,3 +74,36 @@ func TestSubscriptionTotalsSurviveRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestCompletedMeasurementGaugesChangeAfterLateReconciliation(t *testing.T) {
+	row := CompletedUsage{
+		Group: "apps", Service: "mineru", Owner: "owner", KeyID: "key", Outcome: "success",
+		Units: map[string]float64{"documents": 1}, Missing: map[string]float64{"pages": 1}, Count: 1,
+	}
+	var before strings.Builder
+	WriteCompletedUsage(&before, []CompletedUsage{row})
+	for _, want := range []string{
+		"# TYPE mag_key_completed_consumption_unknown gauge",
+		"# TYPE mag_owner_completed_consumption_unknown gauge",
+		`mag_owner_completed_consumption_unknown{group="apps",outcome="success",owner_id="owner",service="mineru",unit="pages"} 1`,
+	} {
+		if !strings.Contains(before.String(), want) {
+			t.Errorf("missing sample or type %s", want)
+		}
+	}
+	row.Units["pages"] = 100
+	delete(row.Missing, "pages")
+	var after strings.Builder
+	WriteCompletedUsage(&after, []CompletedUsage{row})
+	for _, want := range []string{
+		`mag_owner_completed_jobs_total{group="apps",outcome="success",owner_id="owner",service="mineru"} 1`,
+		`mag_owner_completed_consumption_total{group="apps",outcome="success",owner_id="owner",service="mineru",unit="pages"} 100`,
+	} {
+		if !strings.Contains(after.String(), want) {
+			t.Errorf("missing sample %s", want)
+		}
+	}
+	if strings.Contains(after.String(), "_completed_consumption_unknown{") || strings.Contains(after.String(), "_completed_consumption_unknown_total") {
+		t.Errorf("resolved gap retained in scrape: %s", after.String())
+	}
+}

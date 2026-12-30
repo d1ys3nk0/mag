@@ -421,7 +421,7 @@ func WriteCompletedUsage(w io.Writer, rows []CompletedUsage) {
 		{"completed_jobs_total", "counter"},
 		{"job_accounting_gaps", "gauge"},
 		{"completed_consumption_total", "counter"},
-		{"completed_consumption_unknown_total", "counter"},
+		{"completed_consumption_unknown", "gauge"},
 	} {
 		for _, prefix := range []string{"mag_key_", "mag_owner_"} {
 			fmt.Fprintf(w, "# TYPE %s%s %s\n", prefix, e.metric, e.kind)
@@ -447,7 +447,7 @@ func WriteCompletedUsage(w io.Writer, rows []CompletedUsage) {
 			add("completed_consumption_total", unit, value)
 		}
 		for unit, count := range row.Missing {
-			add("completed_consumption_unknown_total", unit, count)
+			add("completed_consumption_unknown", unit, count)
 		}
 	}
 	for d, n := range values {

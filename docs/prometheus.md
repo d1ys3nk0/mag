@@ -111,10 +111,13 @@ forwards data independently of this observation limit. Histograms expose the
 classic `_bucket`, `_sum` and `_count` series.
 
 Native job reconciliation uses its durable ledger for
-`mag_key_completed_jobs_total`, `mag_key_completed_consumption_total`, and
-`mag_key_completed_consumption_unknown_total`. They attribute terminal work
-to the submitting owner and key. Each family also has a `mag_owner_`
-counter across the owner's keys. Request metrics count submission, polling,
+`mag_key_completed_jobs_total` and `mag_key_completed_consumption_total`
+counters. They attribute terminal work to the submitting owner and key.
+The corresponding `mag_owner_` counters aggregate across the owner's keys.
+The `mag_key_completed_consumption_unknown` and
+`mag_owner_completed_consumption_unknown` gauges count completed jobs still
+missing a given measurement. When reconciliation fills a missing value,
+the count falls or the series disappears. Request metrics count submission, polling,
 cancellation and download traffic. Repeated polls and downloads do not add
 completed consumption. `mag_key_job_accounting_gaps` and
 `mag_owner_job_accounting_gaps` are gauges of outstanding ambiguous
