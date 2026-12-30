@@ -424,3 +424,33 @@ func TestRefreshCommitFailureFencesConsumedGrant(t *testing.T) {
 		t.Fatalf("token exchanges: %d", exchanged.Load())
 	}
 }
+
+func TestRefreshRateLimitBackoffIsShared(t *testing.T) {
+	t.Setenv("MAG_DATABASE_URL", "")
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := databaseStore{db: db, key: "shared-rate-limit"}
+	if err := store.Save(fixtureStored(time.Now().Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "try later", http.StatusTooManyRequests)
+	}))
+	defer upstream.Close()
+	for range 2 {
+		client := New(store)
+		client.tokenURL = upstream.URL
+		if _, _, err := client.Authorization(t.Context()); err == nil {
+			t.Fatal("rate-limited expired authorization was accepted")
+		}
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("token exchanges: %d", attempts.Load())
+	}
+}
