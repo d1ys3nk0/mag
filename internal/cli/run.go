@@ -62,7 +62,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	}
 	record := func(ctx context.Context, event metrics.Event) {
 		key := router.AuthenticatedKey(ctx)
-		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: key.OwnerID, Service: key.Service}
+		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: ownerIdentity(key), Service: key.Service}
 		if event.Group == "" {
 			event.Group, _ = ctx.Value(requestGroup{}).(string)
 		}
@@ -88,21 +88,18 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			return
 		}
 		key := router.AuthenticatedKey(ctx)
-		owner := key.OwnerID
-		if owner == "" {
-			owner = "legacy:" + key.ID
-		}
 		if !router.AllowsService(ctx, name) {
 			start := time.Now()
 			const message = "mag: service denied"
 			http.Error(w, message, http.StatusForbidden)
-			if err := totals.Record(nativeEvent(service.Event{Group: group, Service: name, Operation: "denied", Status: http.StatusForbidden,
-				OwnerID: owner, KeyID: key.ID, Outcome: "denied", Latency: time.Since(start), OutputBytes: int64(len(message) + 1)})); err != nil {
-				reporter.persistenceFailure()
-			}
+			record(ctx, nativeEvent(service.Event{Group: group, Service: name, Operation: "denied", Status: http.StatusForbidden,
+				Outcome: "denied", Latency: time.Since(start), OutputBytes: int64(len(message) + 1)}))
 			return
 		}
-		native.Serve(w, req, group, name, suffix, service.Caller{OwnerID: owner, KeyID: key.ID, Lifecycle: keyLifecycle(ctx)})
+		native.Serve(w, req, group, name, suffix, service.Caller{
+			OwnerID: ownerIdentity(key), KeyID: key.ID, Lifecycle: keyLifecycle(ctx),
+			Observe: func(e service.Event) { record(ctx, nativeEvent(e)) },
+		})
 	})
 	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
 		return routes.AdmitKey(keys, w, req)
@@ -112,12 +109,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		return fmt.Errorf("start mandatory local key control: %w", err)
 	}
 	defer control.Close()
-	native, err = service.Open(m.Root(), cfg.Groups, func(e service.Event) {
-		event := nativeEvent(e)
-		if err := totals.Record(event); err != nil {
-			reporter.persistenceFailure()
-		}
-	})
+	native, err = service.Open(m.Root(), cfg.Groups, nil)
 	if err != nil {
 		return err
 	}
@@ -142,10 +134,16 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 
 type requestGroup struct{}
 
+func ownerIdentity(key clientkey.Key) string {
+	if key.OwnerID == "" && key.ID != "" {
+		return "legacy:" + key.ID
+	}
+	return key.OwnerID
+}
+
 func nativeEvent(e service.Event) metrics.Event {
 	return metrics.Event{
-		Identity: metrics.Identity{KeyID: e.KeyID, Owner: e.OwnerID},
-		Group:    e.Group, ServiceName: e.Service, Operation: e.Operation, Outcome: e.Outcome,
+		Group: e.Group, ServiceName: e.Service, Operation: e.Operation, Outcome: e.Outcome,
 		Transport: "http", Status: e.Status, Duration: e.Latency,
 		BytesIn: uint64(e.InputBytes), BytesOut: uint64(e.OutputBytes), Consumption: e.Units, Unknown: e.Unknown,
 	}

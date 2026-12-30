@@ -348,6 +348,11 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	serviceKey, serviceToken, err := keys.CreateService("Legacy gateway", []string{"apps"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, cancel := context.WithCancel(t.Context())
 	address := make(listeningAddress, 1)
 	done := make(chan error, 1)
@@ -407,8 +412,10 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 	request(c, "POST", base+"/apps/entity/v1/entities", emptyToken, `{}`, 403)
 	request(c, "POST", base+"/apps/hidden-service/v1/entities", replacementToken, `{}`, 403)
 	request(c, "POST", base+"/people/entity/v1/entities", replacementToken, `{}`, 401)
-	if n := calls.Load(); n != 3 {
-		t.Fatalf("upstream received %d requests, want 3", n)
+	request(c, "POST", base+"/apps/entity/v1/entities", serviceToken, `{"text":"x"}`, 200)
+	request(c, "POST", base+"/apps/v1/embeddings", serviceToken, `{"model":"embed","input":"a"}`, 200)
+	if n := calls.Load(); n != 5 {
+		t.Fatalf("upstream received %d requests, want 5", n)
 	}
 
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -420,8 +427,10 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 		`mag_owner_requests_total{group="apps",identity="direct",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http"} 2`,
 		`mag_key_tokens_total{group="apps",identity="direct",key_alias="App",key_id="` + replacement.ID + `",model="embed",operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",token_kind="input",transport="http"} 7`,
 		`operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",transport="http",unit="texts"} 2`,
-		`mag_key_consumption_total{group="apps",identity="direct",key_alias="",key_id="` + old.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
-		`mag_key_consumption_unknown_total{group="apps",identity="direct",key_alias="",key_id="` + replacement.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
+		`mag_key_consumption_total{group="apps",identity="direct",key_alias="App",key_id="` + old.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
+		`mag_key_consumption_unknown_total{group="apps",identity="direct",key_alias="App",key_id="` + replacement.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
+		`identity="service",key_alias="Legacy gateway",key_id="` + serviceKey.ID + `",model="",operation="entities",outcome="success",owner_id="` + serviceKey.OwnerID + `"`,
+		`identity="service",key_alias="Legacy gateway",key_id="` + serviceKey.ID + `",model="embed",operation="embeddings",outcome="success",owner_id="` + serviceKey.OwnerID + `"`,
 		`mag_service_jobs_scrape_success 1`,
 	} {
 		if !strings.Contains(scrape, want) {

@@ -29,6 +29,7 @@ import (
 const metadataLimit = 16 << 20
 
 type Caller struct {
+	Observe        func(Event)
 	OwnerID, KeyID string
 	// Lifecycle is cancelled by managed revocation or shutdown independently of the connection.
 	Lifecycle context.Context
@@ -133,7 +134,9 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 	defer func() {
 		e.Latency = time.Since(started)
 		e.InputBytes = input.count.Load()
-		if p.observe != nil {
+		if caller.Observe != nil {
+			caller.Observe(e)
+		} else if p.observe != nil {
 			p.observe(e)
 		}
 	}()

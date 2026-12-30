@@ -87,7 +87,8 @@ family in this table has a matching `mag_owner_*` family with the same suffix.
 
 All rows carry `owner_id`, `identity` (`direct`, `service` or `legacy`) and
 `outcome` (for example `success`, `denied`, `error` or `canceled`). The key
-families also carry `key_id`. OpenAI rows include `key_alias`. Use non-secret display aliases. Owner families sum
+families also carry `key_id` and `key_alias`. New usage from keys issued
+without owner IDs uses a synthetic owner ID derived from that key ID. Use non-secret display aliases. Owner families sum
 keys with a stable owner ID, including retired keys. Choose one family when
 calculating a total. Service-key metrics cover traffic at the MAG boundary.
 The service that issues individual credentials tracks their usage.

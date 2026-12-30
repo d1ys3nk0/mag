@@ -353,7 +353,7 @@ func writeTotals(w io.Writer, prefix string, k series, t totals) {
 	kind := "direct"
 	if k.Service {
 		kind = "service"
-	} else if k.Owner == "" {
+	} else if k.Owner == "" || strings.HasPrefix(k.Owner, "legacy:") {
 		kind = "legacy"
 	}
 	labels := map[string]string{"identity": kind, "owner_id": k.Owner, "outcome": k.Outcome}
