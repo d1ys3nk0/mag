@@ -14,20 +14,22 @@ import (
 	"github.com/d1ys3nk0/mag/internal/provider"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/subscription"
+	"github.com/d1ys3nk0/mag/internal/usage"
 )
 
 type Router struct {
-	cfg                *config.Config
-	reg                *subscription.Registry
-	bindings           *affinity.Store
-	mu                 sync.Mutex
-	next               *balancer.RoundRobin
-	health             map[string]time.Time
-	quota              map[string]quotaObservation
-	credentialMu       sync.RWMutex
-	credentialsStopped bool
-	rejectionCounts    map[rejectionKey]uint64
-	reassignmentCounts map[reassignmentKey]uint64
+	cfg                 *config.Config
+	reg                 *subscription.Registry
+	bindings            *affinity.Store
+	mu                  sync.Mutex
+	next                *balancer.RoundRobin
+	health              map[string]time.Time
+	quota               map[string]quotaObservation
+	credentialMu        sync.RWMutex
+	credentialsStopped  bool
+	rejectionCounts     map[rejectionKey]uint64
+	reassignmentCounts  map[reassignmentKey]uint64
+	authorizationDenied func(context.Context, usage.Subject, string, string)
 }
 
 func New(cfg *config.Config, reg *subscription.Registry) *Router {
@@ -246,10 +248,8 @@ func (r *Router) selectWithAffinity(ctx context.Context, group string, g config.
 	switch {
 	case key.Service && key.LegacyGroup != "":
 		_, err = r.bindings.ReconcileContext(ctx, key.LegacyGroup, thread, session, chooseBinding)
-	case key.OwnerID != "":
-		_, err = r.bindings.ReconcileOwner(ctx, group, key.OwnerID, thread, session, chooseBinding)
-	case key.ID != "":
-		_, err = r.bindings.ReconcileOwner(ctx, group, "legacy:"+key.ID, thread, session, chooseBinding)
+	case key.UserID() != "":
+		_, err = r.bindings.ReconcileOwner(ctx, group, key.UserID(), thread, session, chooseBinding)
 	default:
 		_, err = r.bindings.ReconcileContext(ctx, group, thread, session, chooseBinding)
 	}

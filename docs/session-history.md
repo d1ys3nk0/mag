@@ -13,7 +13,7 @@ MAG stores session metadata and usage in the configured database. Restrict acces
 indefinitely.
 
 [Request and consumption metrics](prometheus.md#gateway-requests) work
-independently of session history and aggregate usage by stable owner across
+independently of session history and aggregate usage by stable user across
 key rotations. Session history uses each request's key for per-chat diagnostics.
 
 ## Admin HTTP API

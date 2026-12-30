@@ -148,8 +148,10 @@ for name in main second; do
     compose run --rm -T -v "$tmp/seed-$name.json:/auth.json:ro" mag auth "$name" --file /auth.json
 done
 
-compose run --rm -T mag keys create --name Service --group default --group pool > "$tmp/service-key"
-compose run --rm -T mag keys create --name Personal --group shared > "$tmp/personal-key"
+compose run --rm -T mag users create --name service
+compose run --rm -T mag users create --name personal
+compose run --rm -T mag keys create --name Service --user service --groups-only default,pool > "$tmp/service-key"
+compose run --rm -T mag keys create --name Personal --user personal --groups-only shared > "$tmp/personal-key"
 for name in service personal; do
     compose exec -T upstream python -c "import sys; open('/tmp/mag-$name-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/$name-key"
 done
@@ -279,7 +281,7 @@ req = urllib.request.Request("http://mag:8080/pool/v1/responses", b'{"model":"gp
 with urllib.request.urlopen(req) as response:
     assert json.load(response)["account"] == open("/tmp/mag-sticky", encoding="utf-8").read()
 PY
-compose exec -T mag /mag keys create --name Fresh --group default > "$tmp/fresh-key"
+compose exec -T mag /mag keys create --name Fresh --user service --groups-only default > "$tmp/fresh-key"
 compose exec -T upstream python -c "import sys; open('/tmp/mag-fresh-key', 'wb').write(sys.stdin.buffer.read())" < "$tmp/fresh-key"
 gateway=mag
 if [ "$backend" = postgres ]; then

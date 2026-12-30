@@ -11,7 +11,8 @@ go install ./cmd/mag
 cp config.example.yaml config.yaml
 mag validate
 mag auth main --device
-mag keys create --name "Codex" --group default
+mag users create --name operator --groups-only default
+mag keys create --name "Codex" --user operator
 mag status
 mag run
 ```
@@ -117,9 +118,14 @@ Supply one source per credential. The configuration stores environment variable 
 | `mag auth NAME --env VARIABLE` | Import a managed Codex ChatGPT session from a named environment variable |
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
 | `mag status [NAME] [--json]` | Show subscription usage, upstream availability and group readiness |
-| `mag keys create --name NAME --group GROUP` | Issue a scoped client key and print its secret once |
-| `mag keys import-litellm --file PATH --group GROUP` | Import scoped credentials from a verified LiteLLM snapshot |
-| `mag keys list` | List key IDs, owner IDs, display names and scopes |
+| `mag users create --name NAME` | Create a user with optional permission filters |
+| `mag users list`, `mag users info NAME [--period PERIOD] [--json]` | List users or inspect identity and usage |
+| `mag users update NAME [--name NAME]`, `mag users delete NAME` | Update or delete a user and revoke its keys |
+| `mag keys create --name NAME --user USER` | Issue a client key and print its secret once |
+| `mag keys list [--user USER]`, `mag keys info ID [--period PERIOD] [--json]` | List or inspect keys and usage |
+| `mag keys update ID` | Update a key name or permission filters |
+| `mag limits set`, `mag limits list`, `mag limits remove ID` | Manage usage budgets and concurrency limits |
+| `mag limits release JOB_ID` | Release an internal job reservation |
 | `mag keys rotate ID` | Issue a replacement for the same owner and scopes |
 | `mag keys revoke ID` | Remove a client key from the registry |
 | `mag run` | Validate subscriptions and serve configured groups |
@@ -135,30 +141,19 @@ Keep the state directory writable and persistent so rotated credentials survive 
 
 ## Manage client keys
 
-Use a CLI release compatible with the server and point both at the same database. For standalone SQLite, use the same `MAG_HOME` and OS user. For PostgreSQL, supply the same `MAG_DATABASE_URL` and encryption configuration to every CLI and replica. See [operations](docs/operations.md) for rolling upgrades. Create keys with the server running or stopped, even before signing in to ChatGPT. In this example, `adapter` is a configured group for an HTTP Responses gateway. Use the server's configuration when creating keys. Repeat `--group` to grant additional configured scopes.
+Use a CLI release compatible with the server and point both at the same database. For standalone SQLite, use the same `MAG_HOME` and OS user. For PostgreSQL, supply the same `MAG_DATABASE_URL` and encryption configuration to every CLI and replica. Create a user before issuing a key, even before signing in to ChatGPT:
 
 ```sh
-mag --config ./config.yaml keys create --name "Responses gateway" --service --group adapter
-mag --config ./config.yaml keys create --name "Operator" --group default
-mag keys list
-mag keys rotate ID
-mag keys revoke ID
+mag users create --name operator --groups-only default
+mag keys create --name "Codex" --user operator
+mag keys list --user operator
+mag keys rotate KEY_ID
+mag keys revoke KEY_ID
 ```
 
-Creation prints JSON with the key ID, stable owner ID, display name, groups and secret. Capture the secret directly into protected storage. Listing reads metadata from the database. Use `keys rotate ID` to issue a replacement for the same owner and scopes. Install the replacement in the client, verify access and revoke the previous ID. If the previous key was compromised, revoke it as soon as the replacement is secured. If output fails after saving a key, inspect the list before retrying.
+Creation prints the secret once; capture it directly in protected storage. Rotation preserves permissions, expiration, conversation bindings and the shared key budget. Install and verify the replacement before revoking the old key. Deleting a user revokes its keys and preserves its history and reserved username. User and key permissions intersect with gateway policies. See [users, keys and usage limits](docs/keys.md) for filters, accounting and recovery.
 
-Use separate groups for people and production apps. Give each app an ordinary
-stable owner, then issue additional credentials with `keys create --owner ID`.
-Use `--model` and `--allow-service` to narrow each credential. The
-`--service` flag remains available for legacy routing. For credential import,
-owner mapping and preserving existing LiteLLM client URLs through the ingress,
-see [MAG client keys and LiteLLM migration](docs/keys.md).
-
-Conversation bindings use the URL group, authenticated owner ID and thread or session identifier. Display names may repeat. Replacement keys retain the owner's bindings. Keys issued before owner IDs were introduced still authenticate with their original scopes and start a per-key binding namespace. Issue separate owned keys for their users and revoke the legacy keys.
-
-Revocation denies subsequent requests using the key. Replicas periodically check revocations and close active requests and WebSockets once observed; database failures can delay that cutoff. Revoking a MAG service key affects all traffic using that key. Revoke an individual employee's credential through the service that issued it.
-
-The database stores key hashes and grants. Protect the database and backups; restoring old state can restore revoked grants. Key commands operate independently of subscription credentials.
+Revocation denies subsequent requests using the key. Replicas periodically check revocations and close active requests and WebSockets once observed; database failures can delay that cutoff. Protect the database and backups; restoring old state can restore revoked grants.
 
 ## Connect Codex
 
@@ -265,7 +260,8 @@ sudo install -m 0600 -o 65532 -g 65532 /path/to/auth.json ./import-auth.json
 docker compose run --rm -v "$PWD/import-auth.json:/auth.json:ro" mag auth main --file /auth.json
 sudo rm ./import-auth.json
 docker compose run --rm mag validate
-docker compose run --rm -T mag keys create --name "Codex" --group default
+docker compose run --rm -T mag users create --name operator --groups-only default
+docker compose run --rm -T mag keys create --name "Codex" --user operator
 docker compose up -d
 docker compose logs -f
 ```
@@ -302,7 +298,7 @@ Every group API request requires a scoped MAG key. The unauthenticated `GET` and
 
 By default MAG stores state in `MAG_HOME/mag.db` (or the user configuration directory when `MAG_HOME` is unset). Set `MAG_DATABASE_URL` to a PostgreSQL URL for a shared database and active-active replicas. `MAG_ENCRYPTION_KEY`, when set, must be standard base64 encoding of exactly 32 bytes; MAG uses AES-GCM to encrypt OAuth state. Without it OAuth state is unencrypted. All processes using a database must use the same encryption mode and key. Startup fails on a mismatch. Protect the database, connection URL, key and backups. See [operations](docs/operations.md) for deployment, recovery and upgrades.
 
-This version does not migrate earlier file-based state. On upgrade from a previous release, provision a new database, issue client keys again and reauthenticate subscriptions. Old keys, OAuth sessions, affinity, job and monitoring history are not imported.
+The upgrade from v0.8.0 requires a coordinated stop of all replicas and administrative CLI processes before migration. Existing database identities and credentials migrate; earlier file-based state does not. See [upgrade and recovery](docs/operations.md#upgrading-from-v080) before starting.
 
 ## Forwarding
 

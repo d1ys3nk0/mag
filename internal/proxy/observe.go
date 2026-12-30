@@ -25,6 +25,7 @@ type turn struct {
 	start                                           time.Time
 	first                                           time.Duration
 	model                                           string
+	requestedModel                                  string
 	usage                                           map[string]uint64
 	outcome                                         string
 	session                                         *metrics.Session
@@ -42,6 +43,7 @@ type usageEnvelope struct {
 	Output        *uint64  `json:"output_tokens"`
 	Prompt        *uint64  `json:"prompt_tokens"`
 	Completion    *uint64  `json:"completion_tokens"`
+	Total         *uint64  `json:"total_tokens"`
 	Seconds       *float64 `json:"seconds"`
 	PromptDetails struct {
 		Cached *uint64 `json:"cached_tokens"`
@@ -112,6 +114,7 @@ func (t *turn) response(r responseObservation) {
 	for name, values := range map[string][]*uint64{
 		"input":        {u.Input, u.Prompt},
 		"output":       {u.Output, u.Completion},
+		"total":        {u.Total},
 		"cached_input": {u.InputDetails.Cached, u.PromptDetails.Cached},
 		"reasoning":    {u.OutputDetails.Reasoning, u.CompletionDetails.Reasoning},
 	} {
@@ -140,7 +143,7 @@ func (t *turn) missingUsage() []string {
 	var missing []string
 	switch t.operation {
 	case "responses", "compact", "chat_completions", "response.create":
-		for _, kind := range []string{"input", "output", "cached_input"} {
+		for _, kind := range []string{"input", "output"} {
 			if _, observed := t.usage[kind]; !observed {
 				missing = append(missing, kind+"_tokens")
 			}
@@ -180,6 +183,7 @@ func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback str
 		missing = t.missingUsage()
 	}
 	rec(ctx, metrics.Event{Operation: t.operation, Status: t.status, Connection: t.connection, BytesIn: t.bytesIn, BytesOut: t.bytesOut,
+		RequestedModel: t.requestedModel, Started: t.start,
 		Consumption: t.consumption, Unknown: missing, Group: t.group, Subscription: t.subscription, Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
 		Usage: t.usage, Duration: time.Since(t.start), FirstToken: t.first})
 }
@@ -400,7 +404,7 @@ func listedModel(models modelPolicy, id string) bool {
 	return ok && list.Lists(id)
 }
 
-func (s *wsObservation) start(payload []byte) bool {
+func (s *wsObservation) start(payload []byte, started time.Time) bool {
 	if s.record == nil {
 		return true
 	}
@@ -410,10 +414,12 @@ func (s *wsObservation) start(payload []byte) bool {
 		return false
 	}
 	model, _ := fieldString(payload, "model")
+	requestedModel := model
 	if !listedModel(s.models, model) {
 		model = ""
 	}
-	t := &wsTurn{turn: turn{start: time.Now(), model: model, group: s.group, subscription: s.subscription, operation: "response.create", bytesIn: uint64(len(payload))}}
+	t := &wsTurn{turn: turn{start: started, model: model, requestedModel: requestedModel, group: s.group,
+		subscription: s.subscription, operation: "response.create", bytesIn: uint64(len(payload))}}
 	if s.metadata != nil {
 		metadata := s.metadata.parse(payload)
 		if metadata.warmup {

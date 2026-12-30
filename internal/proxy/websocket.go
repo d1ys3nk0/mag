@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,14 +58,43 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			return
 		}
 		model, _ := fieldString(payload, "model")
+		requestedModel := model
 		if !listedModel(models, model) {
 			model = "_unknown"
 		}
 		h.record(r.Context(), metrics.Event{Operation: op, Model: model,
+			RequestedModel: requestedModel, Started: time.Now(),
 			Transport: "websocket", Outcome: outcome, BytesIn: uint64(len(payload))})
 	}
 	var client *websocket.Conn
 	var first []byte
+	var clientWrites sync.Mutex
+	writeClient := func(kind int, payload []byte) error {
+		clientWrites.Lock()
+		defer clientWrites.Unlock()
+		return client.WriteMessage(kind, payload)
+	}
+	checkTurn := func(payload []byte, started time.Time) (bool, error) {
+		model, _ := fieldString(payload, "model")
+		err := h.checkUsage(r.Context(), model, "response.create", started)
+		if err == nil {
+			return true, nil
+		}
+		failure := formatUsageError(err)
+		outcome := "error"
+		if failure.Status == http.StatusTooManyRequests {
+			outcome = "denied"
+		}
+		if h.record != nil {
+			h.record(r.Context(), metrics.Event{Operation: "response.create", RequestedModel: model, Started: started,
+				Status: failure.Status, Transport: "websocket", Outcome: outcome, BytesIn: uint64(len(payload))})
+		}
+		response, err := json.Marshal(failure)
+		if err != nil {
+			return false, err
+		}
+		return false, writeClient(websocket.TextMessage, response)
+	}
 	identity := frameIdentity{thread: r.Header.Get("Thread-Id"), session: r.Header.Get("Session-Id")}
 	var queued <-chan webSocketMessage
 	var relayReady chan struct{}
@@ -101,7 +131,11 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			closeWebSocketPolicy(client, "invalid initial response.create")
 			return
 		}
-		if !observation.start(payload) {
+		started := time.Now()
+		if allowed, _ := checkTurn(payload, started); !allowed {
+			return
+		}
+		if !observation.start(payload, started) {
 			return
 		}
 		selectionHeaders := r.Header.Clone()
@@ -299,7 +333,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				}
 				observation.observe(payload)
 			}
-			if err := client.WriteMessage(kind, payload); err != nil {
+			if err := writeClient(kind, payload); err != nil {
 				return
 			}
 		}
@@ -322,6 +356,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 			}
 		}
 		kind, payload := message.kind, message.payload
+		started := time.Now()
 		if kind != websocket.TextMessage && (models != nil || deferred) {
 			recordFrame("unknown", "denied", payload)
 			_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "unsupported message"), time.Now().Add(time.Second))
@@ -358,6 +393,13 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				recordFrame("response.create", "denied", payload)
 				closeWebSocketPolicy(client, "subscription quota reached")
 				break
+			}
+			allowed, err := checkTurn(payload, started)
+			if err != nil {
+				break
+			}
+			if !allowed {
+				continue
 			}
 		}
 		if (deferred || route.BindWebSocketFrames) && typ == "response.create" {
@@ -396,7 +438,7 @@ func (h *handler) restrictedWebSocket(w http.ResponseWriter, r *http.Request, ta
 				identity = next
 			}
 		}
-		if typ == "response.create" && !observation.start(payload) {
+		if typ == "response.create" && !observation.start(payload, started) {
 			recordFrame("response.create", "denied", payload)
 			closeWebSocketPolicy(client, "too many pending turns")
 			break

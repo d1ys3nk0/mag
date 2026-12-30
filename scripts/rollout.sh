@@ -41,5 +41,14 @@ if [ -z "$previous" ]; then
         previous=$candidate
     fi
 fi
-MAG_TEST_CANDIDATE_BINARY="$candidate" MAG_TEST_PREVIOUS_BINARY="$previous" \
+# Registry migration is a coordinated stop, not a mixed-version rollout.
+# Retain the old binary for the migration test and exercise rolling rollback
+# with compatible candidate binaries until a user-aware release exists.
+legacy=
+if ! "$previous" --help 2>&1 | grep -q 'mag users create'; then
+    legacy=$previous
+    previous=$candidate
+    printf '%s\n' 'Previous release uses the legacy registry; testing coordinated migration separately.'
+fi
+MAG_TEST_LEGACY_BINARY="$legacy" MAG_TEST_CANDIDATE_BINARY="$candidate" MAG_TEST_PREVIOUS_BINARY="$previous" \
     go test -race -v -count=1 -timeout=3m ./scripts/rollout

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 type job struct {
 	group, service, origin, id, owner, key string
 	lease                                  int64
+	usage                                  jobUsage
 }
 
 func initJobs(db *state.Store) error {
@@ -137,24 +139,28 @@ func (p *Proxy) metadataTransaction(ctx context.Context, j job, m metadata, subm
 	if err != nil {
 		return err
 	}
-	if updated == 0 && m.state == "success" && len(m.units) != 0 {
+	if updated == 0 && m.state != "" && len(m.units) != 0 {
 		if err := p.fillTerminalMeasurements(ctx, tx, j, m); err != nil {
+			return err
+		}
+	}
+	if submission != 0 || m.state != "" {
+		if err := p.stageJobUsage(ctx, tx, j); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// A later successful observation can resolve a missing measurement for the same
-// job. Terminal state, attribution and already known measurements stay fixed.
+// Later observations can fill gaps or increase cumulative measurements.
 func (p *Proxy) fillTerminalMeasurements(ctx context.Context, tx *sql.Tx, j job, m metadata) error {
 	var unitsJSON, missingJSON []byte
 	query := `SELECT units,missing FROM mag_jobs
-		WHERE group_name=? AND service=? AND origin=? AND id=? AND state='success'`
+		WHERE group_name=? AND service=? AND origin=? AND id=? AND state=?`
 	if p.postgres {
 		query += " FOR UPDATE"
 	}
-	err := tx.QueryRowContext(ctx, p.bind(query), j.group, j.service, j.origin, j.id).Scan(&unitsJSON, &missingJSON)
+	err := tx.QueryRowContext(ctx, p.bind(query), j.group, j.service, j.origin, j.id, m.state).Scan(&unitsJSON, &missingJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -162,7 +168,7 @@ func (p *Proxy) fillTerminalMeasurements(ctx context.Context, tx *sql.Tx, j job,
 		return err
 	}
 	var missing []string
-	if err := json.Unmarshal(missingJSON, &missing); err != nil || len(missing) == 0 {
+	if err := json.Unmarshal(missingJSON, &missing); err != nil {
 		return err
 	}
 	units := map[string]float64{}
@@ -173,15 +179,22 @@ func (p *Proxy) fillTerminalMeasurements(ctx context.Context, tx *sql.Tx, j job,
 		units = map[string]float64{}
 	}
 	remaining := missing[:0]
+	changed := false
+	for name, value := range m.units {
+		if previous, known := units[name]; !known || value > previous {
+			units[name] = value
+			changed = true
+		}
+	}
 	for _, name := range missing {
-		value, ok := m.units[name]
+		_, ok := m.units[name]
 		if !ok || slices.Contains(m.missing, name) {
 			remaining = append(remaining, name)
 			continue
 		}
-		units[name] = value
+		changed = true
 	}
-	if len(remaining) == len(missing) {
+	if !changed {
 		return nil
 	}
 	unitsJSON, err = json.Marshal(units)
@@ -193,8 +206,8 @@ func (p *Proxy) fillTerminalMeasurements(ctx context.Context, tx *sql.Tx, j job,
 		return err
 	}
 	_, err = tx.ExecContext(ctx, p.bind(`UPDATE mag_jobs SET units=?, missing=?
-		WHERE group_name=? AND service=? AND origin=? AND id=? AND state='success'`),
-		string(unitsJSON), string(missingJSON), j.group, j.service, j.origin, j.id)
+		WHERE group_name=? AND service=? AND origin=? AND id=? AND state=?`),
+		string(unitsJSON), string(missingJSON), j.group, j.service, j.origin, j.id, m.state)
 	return err
 }
 
@@ -265,6 +278,9 @@ func (p *Proxy) Run(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		if err := p.retryJobUsage(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("native job usage queue unavailable")
+		}
 		p.reconcile(ctx)
 		select {
 		case <-ctx.Done():

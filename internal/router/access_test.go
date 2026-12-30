@@ -15,6 +15,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/state"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 	"github.com/gorilla/websocket"
 )
@@ -338,7 +339,14 @@ func TestWebSocketModelGrantAppliesToEveryTurn(t *testing.T) {
 		t.Run(strings.Join(subscriptions, "-"), func(t *testing.T) {
 			root := t.TempDir()
 			keys := clientkey.Open(root)
-			_, token, err := keys.CreateScoped("App", clientkey.Grant{Groups: []string{"apps"}, Models: []string{"allowed"}}, false, "")
+			p := clientkey.Permissions{
+				Groups: clientkey.Filter{Only: []string{"apps"}},
+				Models: clientkey.Filter{Only: []string{"allowed"}},
+			}
+			if _, err := keys.CreateUser("alice", p); err != nil {
+				t.Fatal(err)
+			}
+			_, token, err := keys.IssueUser("alice", "App", clientkey.Permissions{}, false, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,13 +387,53 @@ func TestWebSocketModelGrantAppliesToEveryTurn(t *testing.T) {
 			if _, echoed, err := ws.ReadMessage(); err != nil || string(echoed) != allowed {
 				t.Fatalf("allowed turn: %s %v", echoed, err)
 			}
-			if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"hidden"}`)); err != nil {
+			if err := keys.UpdateUser("alice", "", func(p *clientkey.Permissions) {
+				p.Models = clientkey.Filter{Deny: []string{"allowed"}}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			const newlyAllowed = `{"type":"response.create","model":"hidden"}`
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(newlyAllowed)); err != nil {
+				t.Fatal(err)
+			}
+			if _, echoed, err := ws.ReadMessage(); err != nil || string(echoed) != newlyAllowed {
+				t.Fatalf("newly authorized turn: %s %v", echoed, err)
+			}
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)); err != nil {
 				t.Fatal(err)
 			}
 			_, _, err = ws.ReadMessage()
-			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) || frames.Load() != before+1 {
+			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) || frames.Load() != before+2 {
 				t.Fatalf("denied later frame reached upstream: %v", err)
 			}
 		})
+	}
+}
+
+func TestUnavailableRegistryReturnsServiceUnavailable(t *testing.T) {
+	root := t.TempDir()
+	store, err := state.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := clientkey.FromStore(root, store)
+	_, token, err := keys.Create("Client", []string{"default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Groups: map[string]config.Group{"default": {}}}
+	routes := router.New(cfg, &subscription.Registry{Root: root})
+	handler := routes.RequireKey(keys, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("request reached gateway with an unavailable registry")
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/default/v1/models", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unexpected status for registry failure: %d", response.Code)
 	}
 }

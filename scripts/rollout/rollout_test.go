@@ -317,7 +317,8 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 		old.importCredential(t, name, upstream.token)
 	}
 	issueKey := func(target *replica, name string) struct{ ID, Secret string } {
-		data := target.command(t, "keys", "create", "--name", name, "--group", "default")
+		target.command(t, "users", "create", "--name", name)
+		data := target.command(t, "keys", "create", "--name", name, "--user", name, "--groups-only", "default")
 		var key struct{ ID, Secret string }
 		if err := json.Unmarshal(data, &key); err != nil || key.ID == "" || key.Secret == "" {
 			t.Fatal("unexpected key creation result")
@@ -483,5 +484,73 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 		if _, err := os.Stat(replica.root); !os.IsNotExist(err) {
 			t.Fatalf("PostgreSQL replica used its local state directory: %v", err)
 		}
+	}
+}
+
+func TestPostgresCoordinatedLegacyMigration(t *testing.T) {
+	dsn, candidate, legacy := os.Getenv("MAG_TEST_DATABASE_URL"), os.Getenv("MAG_TEST_CANDIDATE_BINARY"), os.Getenv("MAG_TEST_LEGACY_BINARY")
+	if dsn == "" || candidate == "" || legacy == "" {
+		t.Skip("requires PostgreSQL, candidate and legacy binaries")
+	}
+	dsn = isolatedDatabase(t, dsn)
+	upstream := startOrigin(t)
+	old := newReplica(t, legacy, dsn, upstream)
+	next := newReplica(t, candidate, dsn, upstream)
+	for _, name := range []string{"main", "second"} {
+		old.importCredential(t, name, upstream.token)
+	}
+	var key struct{ ID, Secret string }
+	if err := json.Unmarshal(old.command(t, "keys", "create", "--name", "legacy", "--group", "default"), &key); err != nil || key.ID == "" || key.Secret == "" {
+		t.Fatal("unexpected legacy key creation result")
+	}
+	probe := &http.Client{Timeout: time.Second}
+	old.start(t)
+	old.waitStatus(t, probe, http.StatusOK)
+	client := testClient{http: &http.Client{Timeout: 5 * time.Second}, base: "http://" + old.addr, key: key.Secret}
+	account, err := client.account(t.Context(), "legacy-affinity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	expectExit(t, old)
+
+	next.start(t)
+	next.waitStatus(t, probe, http.StatusOK)
+	client.base = "http://" + next.addr
+	if got, err := client.account(t.Context(), "legacy-affinity"); err != nil || got != account {
+		t.Fatalf("migrated credential or affinity failed: %q, %v", got, err)
+	}
+	// A legacy server may become ready, but must reject the migrated key.
+	rollback := newReplica(t, legacy, dsn, upstream)
+	rollback.start(t)
+	rollback.waitStatus(t, probe, http.StatusOK)
+	legacyClient := client
+	legacyClient.base = "http://" + rollback.addr
+	response, err := legacyClient.response(t.Context(), "legacy-affinity", `{"model":"gpt-5","input":"denied"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("legacy server accepted migrated credential: HTTP %d", response.StatusCode)
+	}
+
+	next.command(t, "limits", "set", "--key", key.ID, "--unit", "total", "--period", "lifetime", "--limit", "1")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		response, err = client.response(t.Context(), "legacy-affinity", `{"model":"gpt-5","input":"limited"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode == http.StatusTooManyRequests {
+			break
+		}
+		if response.StatusCode != http.StatusOK || time.Now().After(deadline) {
+			t.Fatalf("migrated credential limit returned HTTP %d", response.StatusCode)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

@@ -130,9 +130,6 @@ func (b backend) metadata(body []byte, root string) (metadata, error) {
 	default:
 		return metadata{}, errors.New("unknown upstream job status")
 	}
-	if m.state != "success" {
-		return m, nil
-	}
 	m.units = map[string]float64{}
 	switch b.Adapter {
 	case "mineru":
@@ -157,7 +154,12 @@ func (b backend) metadata(body []byte, root string) (metadata, error) {
 			documents = 1
 			missingPages = true
 		}
-		m.units["documents"] = documents
+		if wire.Files != nil || documents > 0 {
+			m.units["documents"] = documents
+		} else {
+			m.missing = append(m.missing, "documents")
+			missingPages = true
+		}
 		switch {
 		case wire.Pages != nil && *wire.Pages >= 0:
 			m.units["pages"] = float64(*wire.Pages)
@@ -168,9 +170,13 @@ func (b backend) metadata(body []byte, root string) (metadata, error) {
 			m.missing = append(m.missing, "pages")
 		}
 	case "pyannote":
-		m.measure("audio_seconds", wire.Duration)
+		if m.state == "success" {
+			m.measure("audio_seconds", wire.Duration)
+		}
 	case "video":
-		m.units["jobs"] = 1
+		if m.state == "success" {
+			m.units["jobs"] = 1
+		}
 		m.measure("generated_seconds", wire.Seconds)
 	}
 	return m, nil

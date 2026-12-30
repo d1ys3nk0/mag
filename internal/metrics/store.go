@@ -33,6 +33,8 @@ type Session struct {
 type Event struct {
 	Identity
 	Model, Transport, Outcome string
+	RequestedModel            string
+	Started                   time.Time
 	Group, Subscription       string
 	ServiceName, Operation    string
 	Status                    int

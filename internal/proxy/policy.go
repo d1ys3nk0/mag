@@ -19,6 +19,24 @@ const maxPayload = 64 << 20
 type modelPolicy interface{ Allows(string) bool }
 
 type modelGrantKey struct{}
+type modelPolicyKey struct{}
+
+func WithModelPolicy(r *http.Request, models interface{ Allows(string) bool }) *http.Request {
+	if models == nil {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), modelPolicyKey{}, models))
+}
+
+type modelIntersection struct {
+	group, credential modelPolicy
+}
+
+func (p modelIntersection) Allows(id string) bool {
+	return p.credential.Allows(id) && (p.group == nil || p.group.Allows(id))
+}
+
+func (p modelIntersection) Lists(id string) bool { return listedModel(p.group, id) }
 
 // WithModelGrant binds a key's model allowlist to an already authenticated request.
 func WithModelGrant(r *http.Request, models []string) *http.Request {
@@ -68,6 +86,9 @@ func inspectRequest(r *http.Request, policy modelPolicy, modelID *string, decode
 	if encoding != "" && encoding != "identity" && encoding != "gzip" && encoding != "zstd" {
 		return http.StatusUnsupportedMediaType
 	}
+	if r.Body == nil {
+		return http.StatusBadRequest
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPayload+1))
 	if err != nil {
 		return http.StatusBadRequest
@@ -104,14 +125,14 @@ func inspectRequest(r *http.Request, policy modelPolicy, modelID *string, decode
 		return http.StatusRequestEntityTooLarge
 	}
 	model, ok := fieldString(decoded, "model")
+	if modelID != nil {
+		*modelID = model
+	}
 	if policy != nil && (!ok || model == "") {
 		return http.StatusBadRequest
 	}
 	if policy != nil && !policy.Allows(model) {
 		return http.StatusForbidden
-	}
-	if modelID != nil {
-		*modelID = model
 	}
 	for _, observe := range inspected {
 		observe(decoded)

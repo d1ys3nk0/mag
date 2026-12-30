@@ -4,6 +4,10 @@ server:
   host: 0.0.0.0
   port: 8080
   shutdown_timeout: 15m
+usage:
+  timezone: UTC
+  cache_ttl: 5s
+  uncertain_job_timeout: 1h
 subscriptions:
   main:
     provider: chatgpt

@@ -26,12 +26,27 @@ const usage = `Usage:
   mag [--config PATH] auth NAME (--web | --device | --file PATH | --env VARIABLE)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
-  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...] [--owner ID | --service [--legacy-group GROUP]] [--model MODEL ...] [--allow-service SERVICE ...]
-  mag [--config PATH] keys import-litellm --file PATH --group GROUP [--group GROUP ...] [--model MODEL ...] [--allow-service SERVICE ...]
+  mag users create --name NAME [PERMISSION FLAGS]
+  mag users list
+  mag users info NAME [--period PERIOD] [--json]
+  mag users update NAME [--name NAME] [PERMISSION FLAGS]
+  mag users delete NAME
+  mag keys create --name NAME --user USER [--service [--legacy-group GROUP]] [PERMISSION FLAGS]
+  mag keys list [--user USER]
+  mag keys info ID [--period PERIOD] [--json]
+  mag keys update ID [--name NAME] [PERMISSION FLAGS]
   mag keys rotate ID
-  mag keys list
   mag keys revoke ID
-  mag version`
+  mag limits set (--user USER | --key ID) [--model MODEL | --service SERVICE] --unit UNIT [--period PERIOD] --limit VALUE
+  mag limits list [--user USER | --key ID] [--json]
+  mag limits remove ID
+  mag limits release JOB_ID
+  mag version
+
+Permission flags: --groups-only, --groups-deny, --models-only, --models-deny,
+  --services-only, --services-deny. Use comma-separated identifiers and at
+  most one flag per dimension. Use an empty value to clear a filter.
+Periods: hourly, daily, weekly, monthly (default for info), lifetime.`
 
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
@@ -66,15 +81,20 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if cmd == "add" || cmd == "del" || cmd == "list" {
 		return fmt.Errorf("%s was removed; define subscriptions and groups in the config file", cmd)
 	}
-	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "keys" {
+	if cmd != "run" && cmd != "validate" && cmd != "auth" && cmd != "logout" && cmd != "status" && cmd != "keys" && cmd != "users" && cmd != "limits" {
 		return errors.New("unknown command, see mag --help")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	if cmd == "keys" {
-		return keys(configPath, args, out)
+	switch cmd {
+	case "keys":
+		return keys(ctx, configPath, args, out)
+	case "users":
+		return users(ctx, configPath, args, out)
+	case "limits":
+		return limits(ctx, configPath, args, out)
 	}
 	var name string
 	if (cmd == "auth" || cmd == "logout" || cmd == "status") && len(args) > 0 && args[0] != "--json" {

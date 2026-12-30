@@ -15,6 +15,7 @@ import (
 )
 
 type Config struct {
+	Usage         UsageConfig             `yaml:"usage" json:"usage"`
 	Monitoring    *Monitoring             `yaml:"monitoring" json:"monitoring,omitempty"`
 	Metrics       Metrics                 `yaml:"metrics" json:"metrics"`
 	Server        Server                  `yaml:"server" json:"server"`
@@ -68,7 +69,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, ShutdownTimeout: DefaultShutdownTimeout}}
+	c := &Config{Usage: DefaultUsageConfig(), Server: Server{Host: "127.0.0.1", Port: 8080, ShutdownTimeout: DefaultShutdownTimeout}}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -126,6 +127,9 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("config: multiple YAML documents")
 		}
 		return nil, fmt.Errorf("config: %w", err)
+	}
+	if _, err := c.Usage.Location(); err != nil {
+		return nil, err
 	}
 	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
 		return nil, fmt.Errorf("server requires a host and valid port")

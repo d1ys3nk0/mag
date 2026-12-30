@@ -83,24 +83,34 @@ func embeddingTexts(body []byte) (float64, bool) {
 	if json.Unmarshal(body, &payload) != nil {
 		return 0, false
 	}
-	count := func(input json.RawMessage) (float64, bool) {
-		input = bytes.TrimSpace(input)
-		if len(input) > 0 && input[0] == '"' {
-			return 1, true
-		}
-		return 0, false
-	}
-	if n, ok := count(payload.Input); ok {
-		return n, true
+	input := bytes.TrimSpace(payload.Input)
+	if len(input) > 0 && input[0] == '"' {
+		return 1, true
 	}
 	var texts []json.RawMessage
-	if json.Unmarshal(payload.Input, &texts) != nil || len(texts) == 0 {
+	if json.Unmarshal(input, &texts) != nil || len(texts) == 0 {
 		return 0, false
 	}
-	for _, text := range texts {
-		if _, ok := count(text); !ok {
+	switch bytes.TrimSpace(texts[0])[0] {
+	case '"':
+		for _, text := range texts {
+			if bytes.TrimSpace(text)[0] != '"' {
+				return 0, false
+			}
+		}
+	case '[':
+		for _, text := range texts {
+			var tokens []uint64
+			if json.Unmarshal(text, &tokens) != nil || tokens == nil {
+				return 0, false
+			}
+		}
+	default:
+		var tokens []uint64
+		if json.Unmarshal(input, &tokens) != nil {
 			return 0, false
 		}
+		return 1, true
 	}
 	return float64(len(texts)), true
 }

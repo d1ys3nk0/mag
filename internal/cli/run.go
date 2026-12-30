@@ -26,6 +26,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/secret"
 	"github.com/d1ys3nk0/mag/internal/service"
 	"github.com/d1ys3nk0/mag/internal/subscription"
+	usageaccount "github.com/d1ys3nk0/mag/internal/usage"
 )
 
 func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config, diagnostics io.Writer, startDrain func(time.Time)) error {
@@ -40,6 +41,14 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	}
 	defer listener.Close()
 	store := m.Store()
+	keys := clientkey.FromStore(m.Root(), store)
+	if err := keys.Migrate(ctx); err != nil {
+		return fmt.Errorf("migrate client identities: %w", err)
+	}
+	budgets, err := usageaccount.Open(ctx, store, cfg.Usage)
+	if err != nil {
+		return fmt.Errorf("open usage accounting: %w", err)
+	}
 	totals, err := metrics.FromStore(store)
 	if err != nil {
 		return fmt.Errorf("open usage totals: %w", err)
@@ -49,11 +58,27 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			fmt.Fprintln(diagnostics, "usage totals could not be persisted on shutdown")
 		}
 	}()
-	keys := clientkey.FromStore(m.Root(), store)
 	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
+	recordUsage := func(ctx context.Context, subject usageaccount.Subject, model, svc string, started time.Time, measurement usageaccount.Measurement) {
+		if subject.UserID == "" {
+			return
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if started.IsZero() {
+			started = time.Now()
+		}
+		request := usageaccount.Request{ID: usageaccount.NewID(), Subject: subject, Model: model, Service: svc, Started: started}
+		if err := budgets.Record(writeCtx, request, measurement); err != nil {
+			reporter.persistenceFailure()
+		}
+	}
+	routes.SetAuthorizationDenied(func(ctx context.Context, subject usageaccount.Subject, model, svc string) {
+		recordUsage(ctx, subject, model, svc, time.Now(), usageaccount.Measurement{Outcome: "denied"})
+	})
 	monitor, err := startMonitoring(runCtx, store, cfg.Monitoring, diagnostics)
 	if err != nil {
 		return err
@@ -64,6 +89,9 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	record := func(ctx context.Context, event metrics.Event) {
 		key := router.AuthenticatedKey(ctx)
 		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: ownerIdentity(key), Service: key.Service}
+		if !event.Connection && event.ServiceName == "" && event.Operation != "response.cancel" {
+			recordUsage(ctx, keyUsageSubject(key), event.RequestedModel, "", event.Started, proxy.UsageMeasurement(event))
+		}
 		if event.Group == "" {
 			event.Group, _ = ctx.Value(requestGroup{}).(string)
 		}
@@ -74,10 +102,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 			monitor.record(event)
 		}
 	}
-	forward := proxy.NewObservedRouter(routes.Resolve, "", record)
-	if monitor != nil {
-		forward = proxy.NewMonitoredRouter(routes.Resolve, record)
-	}
+	forward := proxy.NewUsageRouter(routes.Resolve, record, monitor != nil, budgets)
 	var native *service.Proxy
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		group, _, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
@@ -91,6 +116,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		key := router.AuthenticatedKey(ctx)
 		if !router.AllowsService(ctx, name) {
 			start := time.Now()
+			recordUsage(ctx, keyUsageSubject(key), "", name, start, usageaccount.Measurement{Outcome: "denied"})
 			const message = "mag: service denied"
 			http.Error(w, message, http.StatusForbidden)
 			record(ctx, nativeEvent(service.Event{Group: group, Service: name, Operation: "denied", Status: http.StatusForbidden,
@@ -99,7 +125,8 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		}
 		native.Serve(w, req, group, name, suffix, service.Caller{
 			OwnerID: ownerIdentity(key), KeyID: key.ID, Lifecycle: keyLifecycle(ctx),
-			Observe: func(e service.Event) { record(ctx, nativeEvent(e)) },
+			UsageSubject: keyUsageSubject(key),
+			Observe:      func(e service.Event) { record(ctx, nativeEvent(e)) },
 		})
 	})
 	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
@@ -119,7 +146,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		}
 		defer control.Close()
 	}
-	native, err = service.FromStore(store, cfg.Groups, nil)
+	native, err = service.FromStoreWithUsage(store, cfg.Groups, nil, budgets)
 	if err != nil {
 		return err
 	}
@@ -145,10 +172,11 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 type requestGroup struct{}
 
 func ownerIdentity(key clientkey.Key) string {
-	if key.OwnerID == "" && key.ID != "" {
-		return "legacy:" + key.ID
-	}
-	return key.OwnerID
+	return key.UserID()
+}
+
+func keyUsageSubject(key clientkey.Key) usageaccount.Subject {
+	return usageaccount.Subject{UserID: key.UserID(), KeyID: key.ID, BudgetID: key.BudgetID()}
 }
 
 func nativeEvent(e service.Event) metrics.Event {

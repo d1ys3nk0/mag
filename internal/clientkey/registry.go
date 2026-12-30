@@ -2,7 +2,6 @@
 package clientkey
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"slices"
 	"strings"
@@ -55,42 +53,90 @@ func (r Registry) openStore() (*state.Store, func(), error) {
 }
 
 type Key struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Groups      []string `json:"groups"`
-	Models      []string `json:"models"`
-	Services    []string `json:"services"`
-	OwnerID     string   `json:"owner_id,omitempty"`
-	Service     bool     `json:"service,omitempty"`
-	LegacyGroup string   `json:"legacy_group,omitempty"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Groups       []string   `json:"groups"`
+	Models       []string   `json:"models"`
+	Services     []string   `json:"services"`
+	GroupsDeny   []string   `json:"groups_deny,omitempty"`
+	ModelsDeny   []string   `json:"models_deny,omitempty"`
+	ServicesDeny []string   `json:"services_deny,omitempty"`
+	OwnerID      string     `json:"owner_id,omitempty"`
+	Service      bool       `json:"service,omitempty"`
+	LegacyGroup  string     `json:"legacy_group,omitempty"`
+	Budget       string     `json:"budget_id,omitempty"`
+	RotatedFrom  string     `json:"rotated_from,omitempty"`
+	CreatedAt    *time.Time `json:"created_at"`
+	ExpiresAt    *time.Time `json:"expires_at"`
+	RevokedAt    *time.Time `json:"revoked_at"`
+	Blocked      bool       `json:"blocked,omitempty"`
+	Revoked      bool       `json:"revoked,omitempty"`
+
+	userPermissions *Permissions
 }
 
-// Grant scopes a credential independently of the owner's other credentials.
+// UserID retains every existing owner namespace, including ownerless keys.
+func (k Key) UserID() string {
+	if k.OwnerID != "" || k.ID == "" {
+		return k.OwnerID
+	}
+	return "legacy:" + k.BudgetID()
+}
+
+// BudgetID identifies all credentials in one rotation chain.
+func (k Key) BudgetID() string {
+	if k.Budget != "" {
+		return k.Budget
+	}
+	return k.ID
+}
+
+func (k Key) Permissions() Permissions {
+	return Permissions{Filter{k.Groups, k.GroupsDeny}, Filter{k.Models, k.ModelsDeny}, Filter{k.Services, k.ServicesDeny}}
+}
+
+func (k Key) EffectivePermissions() Permissions {
+	p := k.Permissions()
+	if k.userPermissions == nil {
+		return p
+	}
+	return p.Intersect(*k.userPermissions)
+}
+
+func (k *Key) setPermissions(p Permissions) {
+	k.Groups, k.GroupsDeny = p.Groups.Only, p.Groups.Deny
+	k.Models, k.ModelsDeny = p.Models.Only, p.Models.Deny
+	k.Services, k.ServicesDeny = p.Services.Only, p.Services.Deny
+}
+
+func (k Key) Status(now time.Time) string {
+	switch {
+	case k.Revoked:
+		return "revoked"
+	case k.Blocked:
+		return "blocked"
+	case k.ExpiresAt != nil && !k.ExpiresAt.After(now):
+		return "expired"
+	default:
+		return "active"
+	}
+}
+
 type Grant struct {
 	Groups   []string
 	Models   []string
 	Services []string
 }
 
-func (g Grant) key(name, owner string) Key {
-	groups := slices.Clone(g.Groups)
-	slices.Sort(groups)
-	return Key{Name: strings.TrimSpace(name), OwnerID: owner, Groups: groups,
-		Models: slices.Clone(g.Models), Services: slices.Clone(g.Services)}
+func (g Grant) permissions() Permissions {
+	return Permissions{Groups: Filter{Only: g.Groups}, Models: Filter{Only: g.Models}, Services: Filter{Only: g.Services}}
 }
 
 type record struct {
 	Key
-	Hash            string     `json:"sha256"`
-	LiteLLMInstance string     `json:"litellm_instance,omitempty"`
-	VerifiedUserID  string     `json:"verified_user_id,omitempty"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	Blocked         bool       `json:"blocked,omitempty"`
-	Revoked         bool       `json:"revoked,omitempty"`
-}
-
-func (r record) active(now time.Time) bool {
-	return !r.Revoked && !r.Blocked && (r.ExpiresAt == nil || r.ExpiresAt.After(now))
+	Hash            string `json:"sha256"`
+	LiteLLMInstance string `json:"litellm_instance,omitempty"`
+	VerifiedUserID  string `json:"verified_user_id,omitempty"`
 }
 
 func (r Registry) Create(name string, groups []string) (Key, string, error) {
@@ -101,79 +147,131 @@ func (r Registry) CreateService(name string, groups []string, legacyGroup string
 	return r.CreateScoped(name, Grant{Groups: groups}, true, legacyGroup)
 }
 
-// CreateScoped creates a new owner and issues its first credential.
+// CreateScoped creates a separate user and first credential for internal callers.
 func (r Registry) CreateScoped(name string, grant Grant, service bool, legacyGroup string) (Key, string, error) {
-	key := grant.key(name, rand.Text())
-	key.Service, key.LegacyGroup = service, legacyGroup
-	return r.issue(func(records []record) (record, error) {
-		for _, existing := range records {
-			if legacyGroup != "" && existing.LegacyGroup == legacyGroup && existing.active(time.Now()) {
-				return record{}, errors.New("legacy group already has a service owner")
-			}
+	return r.issue(func(data *registryData) (record, error) {
+		user := User{ID: rand.Text(), CreatedAt: nowUTC()}
+		user.Name = data.uniqueName(strings.TrimSpace(name))
+		data.Users = append(data.Users, user)
+		return issueFor(data, user, name, grant.permissions(), service, legacyGroup)
+	})
+}
+
+func (r Registry) IssueOwned(owner, name string, grant Grant) (Key, string, error) {
+	return r.issue(func(data *registryData) (record, error) {
+		user, err := data.userByID(owner)
+		if err != nil {
+			return record{}, err
 		}
+		return issueFor(data, *user, name, grant.permissions(), false, "")
+	})
+}
+
+func (r Registry) IssueUser(username, name string, p Permissions, service bool, legacyGroup string) (Key, string, error) {
+	return r.issue(func(data *registryData) (record, error) {
+		user, err := data.userByName(username)
+		if err != nil {
+			return record{}, err
+		}
+		return issueFor(data, *user, name, p, service, legacyGroup)
+	})
+}
+
+func issueFor(data *registryData, user User, name string, p Permissions, service bool, legacyGroup string) (record, error) {
+	if user.DeletedAt != nil {
+		return record{}, errors.New("user is deleted")
+	}
+	for _, existing := range data.Keys {
+		if legacyGroup != "" && existing.LegacyGroup == legacyGroup && existing.Status(time.Now()) == "active" {
+			return record{}, errors.New("legacy group already has a service credential")
+		}
+	}
+	key := Key{Name: strings.TrimSpace(name), OwnerID: user.ID, Service: service, LegacyGroup: legacyGroup}
+	key.setPermissions(p)
+	return record{Key: key}, nil
+}
+
+// Replace issues a second credential for the same owner, scopes and budget.
+func (r Registry) Replace(id string) (Key, string, error) {
+	return r.issue(func(data *registryData) (record, error) {
+		old, err := data.key(id)
+		if err != nil || old.Status(time.Now()) != "active" {
+			return record{}, errors.New("no active key with that ID")
+		}
+		key := old.Key
+		key.Budget = old.BudgetID()
+		key.RotatedFrom = id
 		return record{Key: key}, nil
 	})
 }
 
-// IssueOwned gives a personal owner another independently scoped credential.
-func (r Registry) IssueOwned(owner, name string, grant Grant) (Key, string, error) {
-	return r.issue(func(records []record) (record, error) {
-		if !personalOwner(records, owner) {
-			return record{}, errors.New("no personal owner with that ID")
-		}
-		return record{Key: grant.key(name, owner)}, nil
-	})
-}
-
-func personalOwner(records []record, owner string) bool {
-	return owner != "" && slices.ContainsFunc(records, func(rec record) bool {
-		return rec.OwnerID == owner && !rec.Service
-	})
-}
-
-// Replace issues a second credential for the same owner and scopes. Revoke
-// the previous credential through RevokeManaged after switching the client.
-func (r Registry) Replace(id string) (Key, string, error) {
-	return r.issue(func(records []record) (record, error) {
-		for _, old := range records {
-			if old.ID == id && old.active(time.Now()) {
-				if old.OwnerID == "" {
-					return record{}, errors.New("legacy key has no owner; issue a new key and revoke the legacy key")
-				}
-				return record{Key: old.Key, ExpiresAt: old.ExpiresAt}, nil
-			}
-		}
-		return record{}, errors.New("no active key with that ID")
-	})
-}
-
-func (r Registry) issue(claim func([]record) (record, error)) (Key, string, error) {
+func (r Registry) issue(claim func(*registryData) (record, error)) (Key, string, error) {
 	var issued record
 	var secret string
-	err := r.update(func(records []record) ([]record, error) {
+	err := r.update(func(data *registryData) error {
 		var err error
-		issued, err = claim(records)
+		issued, err = claim(data)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		issued.ID = rand.Text()
+		issued.ID, issued.CreatedAt = rand.Text(), nowUTC()
+		if issued.Budget == "" {
+			issued.Budget = issued.ID
+		}
 		if !validKey(issued.Key) {
-			return nil, errors.New("key requires a valid name, unique scopes and one group for legacy service routing")
+			return errors.New("key requires a valid name, unique scopes and one group for legacy service routing")
 		}
-		if slices.ContainsFunc(records, func(existing record) bool { return existing.ID == issued.ID }) {
-			return nil, errors.New("duplicate key ID; retry creation")
+		if _, err := data.key(issued.ID); err == nil {
+			return errors.New("duplicate key ID; retry creation")
 		}
 		var entropy [32]byte
 		rand.Read(entropy[:])
 		secret = "mag_" + issued.ID + "." + hex.EncodeToString(entropy[:])
 		hash := sha256.Sum256([]byte(secret))
 		issued.Hash = hex.EncodeToString(hash[:])
-		return append(records, issued), nil
+		data.Keys = append(data.Keys, issued)
+		return nil
 	})
 	if err != nil {
 		return Key{}, "", err
 	}
 	return issued.Key, secret, nil
+}
+
+func (r Registry) Key(id string) (Key, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	data, err := r.load(ctx)
+	if err != nil {
+		return Key{}, err
+	}
+	rec, err := data.key(id)
+	if err != nil {
+		return Key{}, err
+	}
+	return data.effectiveKey(*rec), nil
+}
+
+func (r Registry) UpdateKey(id, name string, change func(*Permissions)) error {
+	return r.update(func(data *registryData) error {
+		rec, err := data.key(id)
+		if err != nil {
+			return err
+		}
+		p := rec.Permissions()
+		change(&p)
+		if rec.LegacyGroup != "" && !slices.Equal(rec.Groups, p.Groups.Only) {
+			return errors.New("legacy routing requires the original group scope")
+		}
+		rec.setPermissions(p)
+		if name != "" {
+			rec.Name = strings.TrimSpace(name)
+		}
+		if !validKey(rec.Key) {
+			return errors.New("invalid key permissions or name")
+		}
+		return nil
+	})
 }
 
 func (r Registry) List() ([]Key, error) {
@@ -183,30 +281,51 @@ func (r Registry) List() ([]Key, error) {
 }
 
 func (r Registry) ListContext(ctx context.Context) ([]Key, error) {
-	records, err := r.load(ctx)
+	data, err := r.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	keys := make([]Key, 0, len(records))
+	keys := make([]Key, 0, len(data.Keys))
 	now := time.Now()
-	for _, record := range records {
-		if record.active(now) {
-			keys = append(keys, record.Key)
+	for _, rec := range data.Keys {
+		if rec.Status(now) == "active" {
+			keys = append(keys, rec.Key)
+		}
+	}
+	return keys, nil
+}
+
+// UserKeys returns all credentials associated with the user, including retired keys.
+func (r Registry) UserKeys(userID string) ([]Key, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	data, err := r.load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]Key, 0)
+	for _, rec := range data.Keys {
+		if rec.UserID() == userID {
+			keys = append(keys, data.effectiveKey(rec))
 		}
 	}
 	return keys, nil
 }
 
 func (r Registry) Revoke(id string) error {
-	return r.update(func(records []record) ([]record, error) {
-		for i, record := range records {
-			if record.ID == id {
-				records[i].Revoked = true
-				break
-			}
+	return r.update(func(data *registryData) error {
+		if rec, err := data.key(id); err == nil {
+			rec.revoke()
 		}
-		return records, nil
+		return nil
 	})
+}
+
+func (r *record) revoke() {
+	if !r.Revoked {
+		r.Revoked = true
+		r.RevokedAt = nowUTC()
+	}
 }
 
 func (r Registry) Authorize(secret, group string) (string, error) {
@@ -216,46 +335,56 @@ func (r Registry) Authorize(secret, group string) (string, error) {
 
 // Authenticate admits a credential using the latest published grant.
 func (r Registry) Authenticate(secret, group string) (Key, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	key, err := r.AuthenticateCredential(secret)
+	if err != nil || !key.EffectivePermissions().Groups.Allows(group) {
+		return Key{}, err
+	}
+	return key, nil
+}
+
+// AuthenticateCredential returns identity and effective permissions before a URL
+// group is checked, so a valid credential's group denial can be attributed.
+func (r Registry) AuthenticateCredential(secret string) (Key, error) {
 	if secret == "" {
 		return Key{}, nil
 	}
-	prefix, _, _ := strings.Cut(secret, ".")
-	records, err := r.load(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	data, err := r.load(ctx)
 	if err != nil {
 		return Key{}, err
 	}
+	prefix, _, _ := strings.Cut(secret, ".")
 	hash := sha256.Sum256([]byte(secret))
 	encoded := []byte(hex.EncodeToString(hash[:]))
 	now := time.Now()
-	for _, record := range records {
-		if record.active(now) && (record.LiteLLMInstance != "" || prefix == "mag_"+record.ID) &&
-			subtle.ConstantTimeCompare([]byte(record.Hash), encoded) == 1 &&
-			slices.Contains(record.Groups, group) {
-			return record.Key, nil
+	for _, rec := range data.Keys {
+		if rec.Status(now) == "active" && (rec.LiteLLMInstance != "" || prefix == "mag_"+rec.ID) &&
+			subtle.ConstantTimeCompare([]byte(rec.Hash), encoded) == 1 {
+			return data.effectiveKey(rec), nil
 		}
 	}
 	return Key{}, nil
 }
 
+func validName(s string) bool {
+	return s != "" && strings.TrimSpace(s) == s && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
 func validKey(key Key) bool {
-	if key.ID == "" || strings.TrimSpace(key.Name) == "" || strings.ContainsFunc(key.Name, unicode.IsControl) || len(key.Groups) == 0 {
-		return false
-	}
-	if key.Service && key.OwnerID == "" {
+	if key.ID == "" || !validName(strings.TrimSpace(key.Name)) || strings.ContainsFunc(key.Name, unicode.IsControl) || key.Service && key.OwnerID == "" {
 		return false
 	}
 	if key.LegacyGroup != "" && (!key.Service || len(key.Groups) != 1 || strings.ContainsFunc(key.LegacyGroup, unicode.IsControl)) {
 		return false
 	}
-	return validScopes(key.Groups) && validScopes(key.Models) && validScopes(key.Services)
+	return key.Permissions().valid()
 }
 
 func validScopes(scopes []string) bool {
 	seen := make(map[string]bool, len(scopes))
 	for _, scope := range scopes {
-		if strings.TrimSpace(scope) != scope || scope == "" || strings.ContainsFunc(scope, unicode.IsControl) || seen[scope] {
+		if !validName(scope) || seen[scope] {
 			return false
 		}
 		seen[scope] = true
@@ -263,66 +392,22 @@ func validScopes(scopes []string) bool {
 	return true
 }
 
-func (r Registry) load(ctx context.Context) ([]record, error) {
-	store, closeStore, err := r.openStore()
-	if err != nil {
-		return nil, err
-	}
-	defer closeStore()
-	raw, err := store.Get(ctx, registryNamespace, registryKey)
-	if err != nil {
-		return nil, err
-	}
-	return decodeRegistry(raw)
-}
-
-func decodeRegistry(raw []byte) ([]record, error) {
-	if raw == nil {
-		return []record{}, nil
-	}
-	invalid := errors.New("invalid key registry")
-	var records []record
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&records); err != nil || records == nil {
-		return nil, invalid
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, invalid
-	}
-	seen := make(map[string]bool, len(records))
-	hashes := make(map[string]bool, len(records))
-	for i := range records {
-		rec := &records[i]
-		decoded, err := hex.DecodeString(rec.Hash)
-		rec.Hash = strings.ToLower(rec.Hash)
-		if !validKey(rec.Key) || seen[rec.ID] || hashes[rec.Hash] || err != nil || len(decoded) != sha256.Size {
-			return nil, invalid
-		}
-		seen[rec.ID] = true
-		hashes[rec.Hash] = true
-	}
-	return records, nil
-}
-
-func (r Registry) update(change func([]record) ([]record, error)) error {
+func (r Registry) update(change func(*registryData) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	store, closeStore, err := r.openStore()
 	if err != nil {
 		return err
 	}
 	defer closeStore()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	return store.Update(ctx, registryNamespace, registryKey, func(raw []byte) ([]byte, error) {
-		records, err := decodeRegistry(raw)
+		data, err := decodeRegistry(raw)
 		if err != nil {
 			return nil, err
 		}
-		records, err = change(records)
-		if err != nil {
+		if err := change(&data); err != nil {
 			return nil, err
 		}
-		return json.Marshal(records)
+		return json.Marshal(data)
 	})
 }

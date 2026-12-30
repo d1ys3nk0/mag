@@ -371,7 +371,7 @@ func TestVideoFillsMissingTerminalUsageAcrossConcurrentPolls(t *testing.T) {
 	defer reopened.Close()
 	final, err := reopened.CompletedUsage(t.Context())
 	if err != nil || len(final) != 1 || final[0].Missing["generated_seconds"] != 0 ||
-		final[0].Units["generated_seconds"] != 3.5 || final[0].Units["jobs"] != 1 || final[0].Count != 1 ||
+		final[0].Units["generated_seconds"] != 5 || final[0].Units["jobs"] != 1 || final[0].Count != 1 ||
 		final[0].Outcome != "success" || final[0].KeyID != "original" {
 		t.Fatalf("reconciled completion: %+v, %v", final, err)
 	}

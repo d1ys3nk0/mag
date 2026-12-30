@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/secret"
 	"github.com/d1ys3nk0/mag/internal/state"
+	"github.com/d1ys3nk0/mag/internal/usage"
 )
 
 const metadataLimit = 16 << 20
@@ -30,6 +32,7 @@ const metadataLimit = 16 << 20
 type Caller struct {
 	Observe        func(Event)
 	OwnerID, KeyID string
+	UsageSubject   usage.Subject
 	// Lifecycle is cancelled by managed revocation or shutdown independently of the connection.
 	Lifecycle context.Context
 }
@@ -60,6 +63,7 @@ type Proxy struct {
 	postgres  bool
 	ownsDB    bool
 	observe   func(Event)
+	usage     *usage.Store
 }
 
 func Open(dir string, groups map[string]config.Group, observe func(Event)) (*Proxy, error) {
@@ -77,10 +81,14 @@ func Open(dir string, groups map[string]config.Group, observe func(Event)) (*Pro
 }
 
 func FromStore(db *state.Store, groups map[string]config.Group, observe func(Event)) (*Proxy, error) {
+	return FromStoreWithUsage(db, groups, observe, nil)
+}
+
+func FromStoreWithUsage(db *state.Store, groups map[string]config.Group, observe func(Event), budgets *usage.Store) (*Proxy, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
-	p := &Proxy{groups: make(map[string]map[string]backend), transport: transport, observe: observe}
+	p := &Proxy{groups: make(map[string]map[string]backend), transport: transport, observe: observe, usage: budgets}
 	for group, entry := range groups {
 		p.groups[group] = make(map[string]backend)
 		for name, cfg := range entry.Services {
@@ -118,6 +126,11 @@ func FromStore(db *state.Store, groups map[string]config.Group, observe func(Eve
 	if err := initJobs(db); err != nil {
 		return nil, fmt.Errorf("open native job ledger: %w", err)
 	}
+	if budgets != nil {
+		if err := initJobUsage(db); err != nil {
+			return nil, fmt.Errorf("open native job usage bindings: %w", err)
+		}
+	}
 	p.db, p.postgres = db.DB, db.Postgres
 	return p, nil
 }
@@ -139,10 +152,18 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 		suffix = "/"
 	}
 	e := Event{Group: group, Service: name, OwnerID: caller.OwnerID, KeyID: caller.KeyID, Operation: "route"}
+	usageReq := usage.Request{Subject: caller.UsageSubject, Service: name, Started: started}
+	if p.usage != nil && caller.UsageSubject.UserID != "" {
+		usageReq.ID = usage.NewID()
+	}
+	var jobUsageStaged, issued bool
 	var input byteCounter
 	defer func() {
 		e.Latency = time.Since(started)
 		e.InputBytes = input.count.Load()
+		if !jobUsageStaged {
+			recordServiceUsage(p.usage, r.Context(), usageReq, e, issued)
+		}
 		if caller.Observe != nil {
 			caller.Observe(e)
 		} else if p.observe != nil {
@@ -197,6 +218,21 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 			return
 		}
 	}
+	enforcementError := func(err error) {
+		e.Status = proxy.WriteUsageError(w, err)
+		e.Outcome = "error"
+		if e.Status == http.StatusTooManyRequests {
+			e.Outcome = "denied"
+		}
+	}
+	// Existing job requests must remain usable after the submission budget is exhausted.
+	if usageReq.ID != "" && route.id == "" && route.file == "" {
+		usageReq.Units = serviceUnits(b.Adapter)
+		if err := p.usage.Check(r.Context(), usageReq); err != nil {
+			enforcementError(err)
+			return
+		}
+	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(started.Add(b.deadline))
 	defer controller.SetReadDeadline(time.Time{})
@@ -223,7 +259,28 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 		}
 	}
 	var submission int64
+	var mayHaveSubmitted bool
 	if route.kind == "submit" {
+		if usageReq.ID != "" {
+			if err := p.usage.Reserve(ctx, usageReq); err != nil {
+				enforcementError(err)
+				return
+			}
+			defer func() {
+				if jobUsageStaged {
+					return
+				}
+				if mayHaveSubmitted {
+					e.Unknown = append(e.Unknown, "job_submission")
+					return
+				}
+				updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				if err := p.usage.UpdateJob(updateCtx, usageReq.ID, "terminal"); err != nil {
+					slog.Warn("unused job reservation could not be released", "group", group, "service", name)
+				}
+			}()
+		}
 		submission, err = p.startSubmission(ctx, j)
 		if err != nil {
 			reject(http.StatusServiceUnavailable, "error", "job ledger unavailable")
@@ -263,6 +320,8 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 		reject(http.StatusServiceUnavailable, "cancelled", "service request cancelled")
 		return
 	}
+	mayHaveSubmitted = submission != 0
+	issued = true
 	resp, err := p.transport.RoundTrip(req)
 	if err != nil {
 		var overflow *http.MaxBytesError
@@ -280,6 +339,7 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 	}
 	defer resp.Body.Close()
 	if submission != 0 && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 409 {
+		mayHaveSubmitted = false
 		if p.clearSubmission(j, submission) {
 			submission = 0
 		}
@@ -300,14 +360,22 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 			return
 		}
 		j.id = m.id
+		if submission != 0 && usageReq.ID != "" {
+			j.usage = jobUsage{id: usageReq.ID, input: input.count.Load(), output: int64(len(m.body)), countJob: b.Adapter == "video"}
+		}
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		err = p.metadataTransaction(commitCtx, j, m, submission)
-		cancel()
 		if err != nil {
+			cancel()
 			slog.Warn("native job update failed", "group", group, "service", name)
 			reject(http.StatusBadGateway, "error", "upstream job could not be recorded")
 			return
 		}
+		jobUsageStaged = j.usage.id != ""
+		if err := p.syncJobUsage(commitCtx, j); err != nil {
+			slog.Warn("native job usage delivery deferred", "group", group, "service", name)
+		}
+		cancel()
 		submission = 0
 		output = bytes.NewReader(m.body)
 		resp.Header.Set("Content-Length", strconv.Itoa(len(m.body)))
@@ -550,5 +618,11 @@ func (p *Proxy) pollJob(ctx context.Context, b backend, j job) bool {
 	if err != nil || m.id != j.id {
 		return false
 	}
-	return p.metadataTransaction(ctx, j, m, 0) == nil
+	if err := p.metadataTransaction(ctx, j, m, 0); err != nil {
+		return false
+	}
+	if err := p.syncJobUsage(ctx, j); err != nil {
+		slog.Warn("native job usage delivery deferred", "group", j.group, "service", j.service)
+	}
+	return true
 }

@@ -127,7 +127,7 @@ per-unit gaps when interpreting totals. For example, a confirmed MinerU
 completion without pages contributes a document and one missing pages
 measurement.
 
-Request and consumption metrics are available with session history disabled.
+Request and consumption metrics are available with session history disabled. The separate [CLI usage reports and limits](keys.md#limits-and-statistics) use durable accounting and do not depend on scraping or session history. Their activation-time historical snapshots have different coverage from current counters.
 
 MAG stores request and synchronous consumption aggregates in the configured database. Keep it across restarts and upgrades and use a consistent backup. An interrupted process can lose work that did not reach a terminal response or session teardown. `mag_usage_persistence_errors_total` counts failed writes in the current process.
 

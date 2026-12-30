@@ -32,6 +32,7 @@ type handler struct {
 	transport *http.Transport
 	record    Recorder
 	monitor   bool
+	budgets   UsageChecker
 }
 
 // New creates a proxy. A non-empty key requires incoming bearer authentication.
@@ -73,7 +74,7 @@ func NewMonitoredRouter(resolve Resolve, record Recorder) http.Handler {
 	return newRouter(resolve, "", record, true)
 }
 
-func newRouter(resolve Resolve, key string, record Recorder, monitor bool) http.Handler {
+func newRouter(resolve Resolve, key string, record Recorder, monitor bool) *handler {
 	return &handler{resolve: resolve, key: key, record: record, monitor: monitor, transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -97,8 +98,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var session sessionObservation
 	var monitorForwarded, websocketHandled bool
 	websocketRequest := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	started := time.Now()
+	var model string
 	if h.record != nil {
-		observed = &turn{start: time.Now(), operation: pathOperation(r.URL.Path)}
+		observed = &turn{start: started, operation: pathOperation(r.URL.Path)}
 		writer := &countedResponse{ResponseWriter: w}
 		w = writer
 		incoming := &countedBody{ReadCloser: r.Body}
@@ -111,10 +114,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			outcome := "error"
 			switch {
-			case r.Context().Err() != nil || (body != nil && !body.eof && body.readError == nil && observed.outcome == ""):
+			case observed.outcome == "" && (r.Context().Err() != nil || (body != nil && !body.eof && body.readError == nil)):
 				outcome = "canceled"
 				observed.outcome = outcome
-			case body != nil && body.readError != nil:
+			case observed.outcome == "" && body != nil && body.readError != nil:
 				observed.outcome = "error"
 			case writer.status >= 400 && writer.status < 500:
 				if writer.status == http.StatusForbidden || writer.status == http.StatusUnauthorized {
@@ -130,6 +133,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			observed.status = writer.status
+			observed.requestedModel = model
 			observed.bytesIn, observed.bytesOut = incoming.bytes.Load(), writer.bytes
 			if websocketRequest {
 				observed.connection = true
@@ -156,6 +160,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if grant, ok := r.Context().Value(modelGrantKey{}).([]string); ok {
 		route.Models = modelGrant{group: route.Models, key: grant}
 	}
+	if policy, ok := r.Context().Value(modelPolicyKey{}).(modelPolicy); ok {
+		_, dynamic := r.Context().Value(websocketAuthorizationKey{}).(func(string, string) bool)
+		if !websocketRequest || !dynamic {
+			route.Models = modelIntersection{group: route.Models, credential: policy}
+		}
+	}
 	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || route.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
 		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
@@ -177,7 +187,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.discover(w, r, route)
 		return
 	}
-	var model string
 	responsesCompat := responses && (route.ResponsesHTTPCompat || (route.GroupAPI && !isCodexRequest(r)))
 	if route.Local != nil && generationRequest {
 		if status := inspectLocalRequest(r, route.Models, &model, func(data []byte) {
@@ -188,7 +197,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
-	} else if chat || responsesCompat || (route.Models != nil && (responses || compact)) {
+	} else if chat || responsesCompat || ((route.Models != nil || h.budgets != nil) && (responses || compact)) {
 		status := inspectRequest(r, route.Models, &model, responsesCompat || chat)
 		if status == 0 && model == "" && (chat || responsesCompat) {
 			status = http.StatusBadRequest
@@ -245,6 +254,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if generationRequest {
+		if err := h.checkUsage(r.Context(), model, operation(route.Path), started); err != nil {
+			status := WriteUsageError(w, err)
+			if observed != nil && status == http.StatusTooManyRequests {
+				observed.outcome = "denied"
+			}
+			return
+		}
+	}
 	if route.DeferredWebSocket && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 		len(r.Header.Values("Thread-Id")) == 0 && len(r.Header.Values("Session-Id")) == 0 {
 		websocketHandled = true
@@ -292,7 +310,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if (route.Models != nil || h.record != nil || route.BindWebSocketFrames) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if (route.Models != nil || h.record != nil || h.budgets != nil || route.BindWebSocketFrames) && websocketRequest {
 		websocketHandled = true
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
