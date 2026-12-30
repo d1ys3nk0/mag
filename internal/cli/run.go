@@ -49,7 +49,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 		}
 	}()
 	keys := clientkey.Open(m.Root())
-	runCtx, stop := context.WithCancel(ctx)
+	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	routes := router.New(cfg, reg)
 	reporter := newCredentialReporter(diagnostics, routes.Revoke)
@@ -129,7 +129,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
-	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
+	return serveUntilStopped(ctx, server, listener, gate, cfg.Server.ShutdownTimeout, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }
 
 type requestGroup struct{}
@@ -303,69 +303,6 @@ func listenMetrics(network, address string) (net.Listener, func(), error) {
 		return nil, nil, err
 	}
 	return listener, cleanup, nil
-}
-
-func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, stop func(), stopCredentials func()) error {
-	stopped := make(chan error, 1)
-	go func() { stopped <- server.Serve(listener) }()
-	var serveErr error
-	select {
-	case serveErr = <-stopped:
-	case <-ctx.Done():
-	}
-	if errors.Is(serveErr, http.ErrServerClosed) {
-		serveErr = nil
-	}
-	stop()
-	credentialsDone := make(chan struct{})
-	go func() { stopCredentials(); close(credentialsDone) }()
-	shutdown, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if err := server.Shutdown(shutdown); err != nil {
-		_ = server.Close()
-		if serveErr == nil {
-			serveErr = err
-		}
-	}
-	if err := gate.drain(shutdown); err != nil && serveErr == nil {
-		serveErr = err
-	}
-	<-credentialsDone
-	return serveErr
-}
-
-// requestGate keeps the registry locked until even hijacked handlers have returned.
-type requestGate struct {
-	handler http.Handler
-	mu      sync.Mutex
-	closed  bool
-	active  sync.WaitGroup
-}
-
-func (g *requestGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
-		return
-	}
-	g.active.Add(1)
-	g.mu.Unlock()
-	defer g.active.Done()
-	g.handler.ServeHTTP(w, r)
-}
-func (g *requestGate) drain(ctx context.Context) error {
-	g.mu.Lock()
-	g.closed = true
-	g.mu.Unlock()
-	done := make(chan struct{})
-	go func() { g.active.Wait(); close(done) }()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 type credentialReporter struct {

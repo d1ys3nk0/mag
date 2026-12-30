@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/config"
 )
@@ -20,7 +21,7 @@ func TestLoadDefaultsAndModelPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 {
+	if c.Server.Host != "127.0.0.1" || c.Server.Port != 8080 || c.Server.ShutdownTimeout != 15*time.Minute {
 		t.Fatalf("unexpected defaults: %+v", c.Server)
 	}
 	p := c.Groups["default"].Models

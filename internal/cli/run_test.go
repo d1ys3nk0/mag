@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -64,6 +66,100 @@ func TestHandlerDrainHonorsDeadline(t *testing.T) {
 	}
 }
 
+func TestShutdownDrainsUpgradedConnections(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			gate := &requestGate{
+				ping: func(context.Context) error { return nil },
+				handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn, rw, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+					_ = rw.Flush()
+					_, _ = rw.ReadByte()
+				}),
+			}
+			server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context {
+				return context.WithoutCancel(ctx)
+			}}
+			done := make(chan error, 1)
+			deadline := 2 * time.Second
+			go func() { done <- serveUntilStopped(ctx, server, listener, gate, deadline, func() {}, func() {}) }()
+			conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, _ = io.WriteString(conn, "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, nil)
+			if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("upgrade response: %v %v", resp, err)
+			}
+			resp.Body.Close()
+			client := &http.Client{Timeout: time.Second}
+			defer client.CloseIdleConnections()
+			url := "http://" + listener.Addr().String()
+			check := func(path string) int {
+				t.Helper()
+				response, err := client.Get(url + path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				_, _ = io.Copy(io.Discard, response.Body)
+				return response.StatusCode
+			}
+			if status := check("/readyz"); status != http.StatusOK {
+				t.Fatalf("ready status = %d", status)
+			}
+			stop()
+			for status := check("/readyz"); status != http.StatusServiceUnavailable; status = check("/readyz") {
+				time.Sleep(time.Millisecond)
+			}
+			if status := check("/new"); status != http.StatusServiceUnavailable {
+				t.Fatalf("new request status = %d", status)
+			}
+			if force {
+				if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+					t.Fatalf("upgraded connection still open at deadline: %v", err)
+				}
+				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("shutdown: %v", err)
+				}
+				return
+			}
+			if _, err := conn.Write([]byte{1}); err != nil {
+				t.Fatalf("upgrade closed during drain: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadinessReportsDatabaseFailure(t *testing.T) {
+	gate := &requestGate{ping: func(context.Context) error { return errors.New("synthetic database failure") }}
+	response := httptest.NewRecorder()
+	gate.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "synthetic") {
+		t.Fatalf("readiness response: %d %q", response.Code, response.Body)
+	}
+}
+
 type failedListener struct{}
 
 func (failedListener) Accept() (net.Conn, error) { return nil, errors.New("synthetic accept failure") }
@@ -74,7 +170,7 @@ func TestServeErrorCancelsServerWork(t *testing.T) {
 	defer cancel()
 	stopped := make(chan struct{})
 	gate := &requestGate{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
-	err := serveUntilStopped(ctx, &http.Server{Handler: gate}, failedListener{}, gate, func() { close(stopped) }, func() {})
+	err := serveUntilStopped(ctx, &http.Server{Handler: gate}, failedListener{}, gate, time.Minute, func() { close(stopped) }, func() {})
 	if err == nil || !strings.Contains(err.Error(), "synthetic accept failure") {
 		t.Fatalf("serve: %v", err)
 	}

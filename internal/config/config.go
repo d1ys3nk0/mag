@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"time"
 
 	"github.com/d1ys3nk0/mag/internal/policy"
 	"github.com/d1ys3nk0/mag/internal/secret"
@@ -21,9 +22,13 @@ type Config struct {
 	Upstreams     map[string]Upstream     `yaml:"upstreams" json:"upstreams,omitempty"`
 	Groups        map[string]Group        `yaml:"groups" json:"groups"`
 }
+
+const DefaultShutdownTimeout = 15 * time.Minute
+
 type Server struct {
-	Host string `yaml:"host" json:"host"`
-	Port int    `yaml:"port" json:"port"`
+	Host            string        `yaml:"host" json:"host"`
+	Port            int           `yaml:"port" json:"port"`
+	ShutdownTimeout time.Duration `yaml:"shutdown_timeout" json:"shutdown_timeout"`
 }
 type Metrics struct {
 	Listen          string `yaml:"listen" json:"listen"`
@@ -63,7 +68,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080}}
+	c := &Config{Server: Server{Host: "127.0.0.1", Port: 8080, ShutdownTimeout: DefaultShutdownTimeout}}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -124,6 +129,9 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Server.Host == "" || c.Server.Port < 1 || c.Server.Port > 65535 {
 		return nil, fmt.Errorf("server requires a host and valid port")
+	}
+	if c.Server.ShutdownTimeout <= 0 {
+		return nil, fmt.Errorf("server.shutdown_timeout must be positive")
 	}
 	if err := secret.Validate(c.Metrics.BearerTokenEnv, c.Metrics.BearerTokenFile); err != nil {
 		return nil, fmt.Errorf("metrics bearer token: %w", err)

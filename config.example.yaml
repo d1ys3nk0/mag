@@ -3,6 +3,7 @@
 server:
   host: 0.0.0.0
   port: 8080
+  shutdown_timeout: 15m
 subscriptions:
   main:
     provider: chatgpt
