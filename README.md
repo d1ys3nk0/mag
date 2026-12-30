@@ -304,7 +304,7 @@ Every client request requires a scoped MAG key for its URL group. To upgrade an 
 
 The listener uses plaintext HTTP. Restrict network access and use a protected tunnel or TLS termination for remote clients.
 
-`MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, Linux Secret Service stores an encryption key per subscription; when it is unavailable, MAG falls back to owner-only files. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
+`MAG_HOME` chooses the state directory. Otherwise MAG uses the user configuration directory. By default, Linux Secret Service stores an encryption key per subscription. On headless Linux, MAG falls back to owner-only files if Secret Service is unavailable; on a desktop, it reports an error instead. `MAG_CREDENTIAL_STORE=keyring` requires keyring storage. `MAG_CREDENTIAL_STORE=file` selects owner-only unencrypted files. The container selects file storage, so its persistent data directory contains unencrypted credentials. Use a private local filesystem with file locking and encrypted backups.
 
 ## Upgrade from v0.1.0
 
