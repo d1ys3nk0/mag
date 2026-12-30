@@ -473,10 +473,11 @@ func (s *source) Unavailable() {
 }
 
 type quotaObservation struct {
-	windows          []provider.Window
-	exhaustedUntil   time.Time
-	exhaustedUnknown bool
-	checkedAt        time.Time
+	windows               []provider.Window
+	exhaustedUntil        time.Time
+	exhaustedUnknown      bool
+	exhaustionUnpublished bool
+	checkedAt             time.Time
 }
 
 // quotaLevel returns 0 for eligible, 1 for existing bindings only, and 2 for rejection.
@@ -489,12 +490,17 @@ func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Cl
 	if persistErr != nil {
 		return 2
 	}
-	if persisted != nil {
+	if persisted != nil && (!observation.exhaustionUnpublished || !persisted.Observed.Before(observation.checkedAt)) {
+		observation.exhaustionUnpublished = false
 		observation.exhaustedUntil = persisted.Until
 		observation.exhaustedUnknown = persisted.Unknown
 		if observation.checkedAt.Before(persisted.Observed) {
 			observation.checkedAt = persisted.Observed
 		}
+	}
+	if persisted == nil && !observation.exhaustionUnpublished {
+		observation.exhaustedUntil = time.Time{}
+		observation.exhaustedUnknown = false
 	}
 	refresh := observation.checkedAt.IsZero() || now.Sub(observation.checkedAt) >= 15*time.Second
 	for _, w := range observation.windows {
@@ -522,6 +528,11 @@ func (r *Router) quotaLevel(ctx context.Context, name string, client provider.Cl
 						if 100-w.UsedPercent <= group.Quota.ForWindow(w.DurationSeconds).Reject {
 							healthy = false
 						}
+					}
+					if healthy && persisted == nil {
+						observation.exhaustedUntil = time.Time{}
+						observation.exhaustedUnknown = false
+						observation.exhaustionUnpublished = false
 					}
 					if healthy && persisted != nil {
 						current, err := r.bindings.Quota(storageCtx, name, func(current *affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
@@ -577,10 +588,9 @@ func (s *source) QuotaRejected(reset time.Time) {
 	}
 	observation.checkedAt = time.Now()
 	observation.exhaustedUntil = reset
-	s.router.quota[s.name] = observation
 	storageCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, _ = s.router.bindings.Quota(storageCtx, s.name, func(old *affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
+	_, err := s.router.bindings.Quota(storageCtx, s.name, func(old *affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
 		next := &affinity.QuotaRejection{Until: reset, Unknown: observation.exhaustedUnknown, Observed: observation.checkedAt}
 		if old != nil && old.Until.After(next.Until) {
 			next.Until = old.Until
@@ -588,6 +598,8 @@ func (s *source) QuotaRejected(reset time.Time) {
 		}
 		return next, nil
 	})
+	observation.exhaustionUnpublished = err != nil
+	s.router.quota[s.name] = observation
 	if s.key != "" {
 		_ = s.router.bindings.RejectKey(storageCtx, s.keyGroup, s.key, s.binding, s.generation)
 	}

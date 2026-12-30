@@ -132,3 +132,25 @@ func TestProviderQuotaCountsOncePerAdmittedSocketTurn(t *testing.T) {
 	s.QuotaRejected(time.Now().Add(time.Hour))
 	check("2")
 }
+
+func TestPeerClearsPublishedQuotaRejection(t *testing.T) {
+	root := t.TempDir()
+	config := &config.Config{}
+	reg := &subscription.Registry{Root: root}
+	first, peer := New(config, reg), New(config, reg)
+	client := &quotaMetricsClient{}
+	group := config.Groups["unused"]
+	s := &source{router: first, name: "work"}
+	s.QuotaRejected(time.Time{})
+	if level := peer.quotaLevel(t.Context(), "work", client, group); level != 2 {
+		t.Fatalf("peer quota before clearing: %d", level)
+	}
+	if _, err := first.bindings.Quota(t.Context(), "work", func(*affinity.QuotaRejection) (*affinity.QuotaRejection, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if level := peer.quotaLevel(t.Context(), "work", client, group); level != 0 {
+		t.Fatalf("peer quota after clearing: %d", level)
+	}
+}
