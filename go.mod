@@ -3,12 +3,10 @@ module github.com/d1ys3nk0/mag
 go 1.27.5
 
 require (
-	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/klauspost/compress v1.21.0
 	github.com/tiktoken-go/tokenizer v0.10.0
-	github.com/zalando/go-keyring v0.2.9
 	go.yaml.in/yaml/v3 v3.0.6
 	modernc.org/sqlite v1.64.0
 )
