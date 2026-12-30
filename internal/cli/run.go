@@ -24,6 +24,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/proxy"
 	"github.com/d1ys3nk0/mag/internal/router"
 	"github.com/d1ys3nk0/mag/internal/secret"
+	"github.com/d1ys3nk0/mag/internal/service"
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
@@ -62,6 +63,9 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	record := func(ctx context.Context, event metrics.Event) {
 		key := router.AuthenticatedKey(ctx)
 		event.Identity = metrics.Identity{KeyID: key.ID, Alias: key.Name, Owner: key.OwnerID, Service: key.Service}
+		if event.Group == "" {
+			event.Group, _ = ctx.Value(requestGroup{}).(string)
+		}
 		if err := totals.Record(event); err != nil {
 			reporter.persistenceFailure()
 		}
@@ -73,15 +77,58 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	if monitor != nil {
 		forward = proxy.NewMonitoredRouter(routes.Resolve, record)
 	}
+	var native *service.Proxy
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		group, _, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
+		ctx := context.WithValue(req.Context(), requestGroup{}, group)
+		req = req.WithContext(ctx)
+		group, name, suffix, ok := routes.NativeService(req.URL.Path)
+		if !ok {
+			forward.ServeHTTP(w, req)
+			return
+		}
+		key := router.AuthenticatedKey(ctx)
+		owner := key.OwnerID
+		if owner == "" {
+			owner = "legacy:" + key.ID
+		}
+		if !router.AllowsService(ctx, name) {
+			start := time.Now()
+			const message = "mag: service denied"
+			http.Error(w, message, http.StatusForbidden)
+			if err := totals.Record(nativeEvent(service.Event{Group: group, Service: name, Operation: "denied", Status: http.StatusForbidden,
+				OwnerID: owner, KeyID: key.ID, Outcome: "denied", Latency: time.Since(start), OutputBytes: int64(len(message) + 1)})); err != nil {
+				reporter.persistenceFailure()
+			}
+			return
+		}
+		native.Serve(w, req, group, name, suffix, service.Caller{OwnerID: owner, KeyID: key.ID, Lifecycle: keyLifecycle(ctx)})
+	})
 	admission := newKeyGate(keys, func(w http.ResponseWriter, req *http.Request) (*http.Request, string) {
 		return routes.AdmitKey(keys, w, req)
-	}, forward)
+	}, dispatch)
 	control, err := keys.StartControl(admission.revoke)
 	if err != nil {
 		return fmt.Errorf("start mandatory local key control: %w", err)
 	}
 	defer control.Close()
-	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals, monitor, routes.WriteSubscriptionMetrics)
+	native, err = service.Open(m.Root(), cfg.Groups, func(e service.Event) {
+		event := nativeEvent(e)
+		if err := totals.Record(event); err != nil {
+			reporter.persistenceFailure()
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer native.Close()
+	nativeDone := make(chan struct{})
+	go func() { defer close(nativeDone); native.Run(runCtx) }()
+	defer func() { stop(); <-nativeDone }()
+	stopMetrics, err := serveMetrics(runCtx, cfg.Metrics, reg, totals, monitor, func(w io.Writer) {
+		routes.WriteSubscriptionMetrics(w)
+		writeNativeCompletionMetrics(runCtx, w, native)
+	})
 	if err != nil {
 		return err
 	}
@@ -91,6 +138,35 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
 	return serveUntilStopped(ctx, server, listener, gate, func() { admission.stop(); stop(); reg.StopMaintenance() }, routes.StopCredentials)
+}
+
+type requestGroup struct{}
+
+func nativeEvent(e service.Event) metrics.Event {
+	return metrics.Event{
+		Identity: metrics.Identity{KeyID: e.KeyID, Owner: e.OwnerID},
+		Group:    e.Group, ServiceName: e.Service, Operation: e.Operation, Outcome: e.Outcome,
+		Transport: "http", Status: e.Status, Duration: e.Latency,
+		BytesIn: uint64(e.InputBytes), BytesOut: uint64(e.OutputBytes), Consumption: e.Units, Unknown: e.Unknown,
+	}
+}
+
+func writeNativeCompletionMetrics(ctx context.Context, w io.Writer, native *service.Proxy) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	events, err := native.CompletedUsage(ctx)
+	fmt.Fprintln(w, "# TYPE mag_service_jobs_scrape_success gauge")
+	if err != nil {
+		fmt.Fprintln(w, "mag_service_jobs_scrape_success 0")
+		return
+	}
+	fmt.Fprintln(w, "mag_service_jobs_scrape_success 1")
+	rows := make([]metrics.CompletedUsage, 0, len(events))
+	for _, e := range events {
+		rows = append(rows, metrics.CompletedUsage{Group: e.Group, Service: e.Service, Owner: e.OwnerID,
+			KeyID: e.KeyID, Outcome: e.Outcome, Units: e.Units, Missing: e.Missing, Count: e.Count})
+	}
+	metrics.WriteCompletedUsage(w, rows)
 }
 
 func serveMetrics(ctx context.Context, cfg config.Metrics, reg *subscription.Registry, store *metrics.Store, monitor *monitoringService, subscriptionMetrics func(io.Writer)) (func(), error) {

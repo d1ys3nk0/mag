@@ -36,6 +36,9 @@ func (h *handler) discover(w http.ResponseWriter, r *http.Request, route Route) 
 		entries = append(entries, h.subscriptionCatalog(r, route)...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(route.Local)) {
+		if route.Models != nil && !route.Models.Allows(id) {
+			continue
+		}
 		model := route.Local[id].Model
 		if r.URL.Query().Get("type") != "all" && model.Type != "" && model.Type != "chat" {
 			continue
@@ -90,7 +93,11 @@ func (h *handler) subscriptionCatalog(r *http.Request, route Route) []json.RawMe
 	if resp.StatusCode == http.StatusUnauthorized {
 		source.Invalidate(generation)
 	}
-	if resp.StatusCode != http.StatusOK || filterCatalog(resp, route.Models) != nil {
+	policy := route.Models
+	if policy == nil {
+		policy = allowAllModels{}
+	}
+	if resp.StatusCode != http.StatusOK || filterCatalog(resp, policy) != nil {
 		return nil
 	}
 	var result struct {

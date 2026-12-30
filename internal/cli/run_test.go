@@ -4,12 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/d1ys3nk0/mag/internal/config"
-	"github.com/d1ys3nk0/mag/internal/metrics"
-	"github.com/d1ys3nk0/mag/internal/policy"
-	"github.com/d1ys3nk0/mag/internal/provider"
-	"github.com/d1ys3nk0/mag/internal/router"
-	"github.com/d1ys3nk0/mag/internal/subscription"
 	"io"
 	"net"
 	"net/http"
@@ -17,8 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/d1ys3nk0/mag/internal/clientkey"
+	"github.com/d1ys3nk0/mag/internal/config"
+	"github.com/d1ys3nk0/mag/internal/metrics"
+	"github.com/d1ys3nk0/mag/internal/policy"
+	"github.com/d1ys3nk0/mag/internal/provider"
+	"github.com/d1ys3nk0/mag/internal/router"
+	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
 func TestCredentialEventsAreSanitizedAndRetriesRateLimited(t *testing.T) {
@@ -281,5 +284,148 @@ func TestMixedGroupReadinessRequiresEligibleProvider(t *testing.T) {
 				t.Fatalf("unexpected readiness: %+v", report)
 			}
 		})
+	}
+}
+
+func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mag-gateway-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("MAG_HOME", dir)
+	m, err := subscription.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+			t.Error("forwarded client credentials")
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":7,"total_tokens":7}}`)
+		case "/v1/entities":
+			_, _ = io.WriteString(w, `{"entities":[]}`)
+		default:
+			t.Errorf("unexpected upstream path %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer upstream.Close()
+
+	route := config.Service{BaseURL: upstream.URL, Unauthenticated: true, Adapter: "gliner",
+		Routes: []config.ServiceRoute{{Method: "POST", Path: "/v1/entities"}}}
+	group := config.Group{Upstreams: []string{"fixture"}, Services: map[string]config.Service{"entity": route, "hidden-service": route}}
+	socket := filepath.Join(dir, "metrics.sock")
+	const scrapeToken = "synthetic-scrape-credential"
+	t.Setenv("MAG_TEST_GATEWAY_SCRAPE_TOKEN", scrapeToken)
+	cfg := &config.Config{
+		Server:  config.Server{Host: "127.0.0.1"},
+		Metrics: config.Metrics{Listen: "unix://" + socket, BearerTokenEnv: "MAG_TEST_GATEWAY_SCRAPE_TOKEN"},
+		Groups:  map[string]config.Group{"apps": group, "people": group},
+		Upstreams: map[string]config.Upstream{"fixture": {
+			BaseURL: upstream.URL + "/v1", Unauthenticated: true,
+			Models: map[string]config.Model{"embed": {Type: "embedding"}, "hidden": {Type: "embedding"}},
+		}},
+	}
+	keys := clientkey.Open(dir)
+	grant := clientkey.Grant{Groups: []string{"apps"}, Models: []string{"embed"}, Services: []string{"entity"}}
+	old, oldToken, err := keys.CreateScoped("App", grant, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, replacementToken, err := keys.IssueOwned(old.OwnerID, "App", grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, emptyToken, err := keys.IssueOwned(old.OwnerID, "Deny all", clientkey.Grant{Groups: grant.Groups, Models: []string{}, Services: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	address := make(listeningAddress, 1)
+	done := make(chan error, 1)
+	go func() { done <- runServer(ctx, m, cfg, address) }()
+	var base string
+	select {
+	case base = <-address:
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+	case err := <-done:
+		cancel()
+		t.Fatalf("runServer: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("MAG did not start")
+	}
+	c := &http.Client{Timeout: 5 * time.Second}
+	request := func(c *http.Client, method, url, token, body string, status int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Api-Key", "fixture-client-header")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status {
+			t.Fatalf("%s %s: %d %q %v", method, url, resp.StatusCode, raw, err)
+		}
+		return string(raw)
+	}
+	catalog := request(c, "GET", base+"/apps/v1/models?type=all", oldToken, "", 200)
+	if !strings.Contains(catalog, `"id":"embed"`) || strings.Contains(catalog, "hidden") {
+		t.Fatalf("unexpected catalog %s", catalog)
+	}
+	if catalog := request(c, "GET", base+"/apps/v1/models?type=all", emptyToken, "", 200); strings.Contains(catalog, `"id"`) {
+		t.Fatalf("empty grant exposed models: %s", catalog)
+	}
+	request(c, "POST", base+"/apps/v1/embeddings", oldToken, `{"model":"hidden","input":"a"}`, 403)
+	request(c, "POST", base+"/apps/v1/embeddings", replacementToken, `{"model":"embed","input":["a","b"]}`, 200)
+	request(c, "POST", base+"/apps/entity/v1/entities", oldToken, `{"text":"x"}`, 200)
+	request(c, "POST", base+"/apps/entity/v1/entities", replacementToken, `{}`, 200)
+	if err := keys.RevokeManaged(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	request(c, "POST", base+"/apps/entity/v1/entities", oldToken, `{}`, 401)
+	request(c, "POST", base+"/apps/entity/v1/entities", emptyToken, `{}`, 403)
+	request(c, "POST", base+"/apps/hidden-service/v1/entities", replacementToken, `{}`, 403)
+	request(c, "POST", base+"/people/entity/v1/entities", replacementToken, `{}`, 401)
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("upstream received %d requests, want 3", n)
+	}
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	scrape := request(&http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", "http://unix/metrics", scrapeToken, "", 200)
+	for _, want := range []string{
+		`mag_owner_requests_total{group="apps",identity="direct",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http"} 2`,
+		`mag_key_tokens_total{group="apps",identity="direct",key_alias="App",key_id="` + replacement.ID + `",model="embed",operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",token_kind="input",transport="http"} 7`,
+		`operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",transport="http",unit="texts"} 2`,
+		`mag_key_consumption_total{group="apps",identity="direct",key_alias="",key_id="` + old.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
+		`mag_key_consumption_unknown_total{group="apps",identity="direct",key_alias="",key_id="` + replacement.ID + `",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http",unit="texts"} 1`,
+		`mag_service_jobs_scrape_success 1`,
+	} {
+		if !strings.Contains(scrape, want) {
+			t.Errorf("missing scrape sample %s", want)
+		}
 	}
 }

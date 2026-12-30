@@ -1,6 +1,6 @@
 # Model Access Gateway
 
-MAG serves chat, embeddings and speech-to-text through group-scoped OpenAI-compatible endpoints. Groups can combine ChatGPT subscriptions with self-hosted inference servers. MAG manages ChatGPT sign-in, token refresh, subscription selection and conversation affinity. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
+MAG serves chat, embeddings and speech-to-text through group-scoped OpenAI-compatible endpoints and proxies native APIs such as MinerU, GLiNER, pyannote and video services. Groups can combine ChatGPT subscriptions with self-hosted inference servers. MAG manages ChatGPT sign-in, token refresh, subscription selection and conversation affinity. The ChatGPT integration depends on the native Codex backend, which can change between client versions.
 
 ## Configure and run
 
@@ -69,6 +69,16 @@ Codex requests receive the native model catalog. OpenCode and other OpenAI-compa
 MAG forwards native Codex Responses requests and adapts generic HTTP Responses requests for ChatGPT, including aggregating the provider's stream for non-streaming callers. The optional `responses_http_compat: true` still forces HTTP adaptation for a ChatGPT-only group and disables WebSocket upgrades there. Chat Completions requests for ChatGPT are translated to Responses. The adapter supports one choice, text, user image URLs, function tools and tool results, streaming, usage and output-token limits. Supported fields depend on the upstream. Clients send conversation history with each Chat Completions request.
 
 
+## Native service API
+
+Configure a group's `services` and call each service through
+`/<group>/<service>/<path>` with a MAG bearer key. An API key inherits its
+group's model and service permissions. A key-specific allowlist limits
+discovery and requests to the intersection of its list and the group's
+configuration. MAG attributes native traffic to the authenticated owner and
+key, and reconciles asynchronous jobs when the submitting client is offline.
+See [native service configuration](docs/services.md).
+
 ## Self-hosted inference
 
 Use [the ChatGPT configuration](config.example.yaml), [the local-only example](examples/local.yaml) or [the mixed example](examples/mixed.yaml) as a starting point. Set each upstream's `base_url` to its API base, including any version prefix. Use the exact model ID the server accepts and record the capabilities and context limit verified for that model. A local-only group needs no ChatGPT sign-in. Start the upstream, validate the configuration, check availability with `mag status` and issue a key scoped to the group.
@@ -108,6 +118,7 @@ Supply one source per credential. The configuration stores environment variable 
 | `mag logout NAME` | Remove stored credentials, including for a name removed from configuration |
 | `mag status [NAME] [--json]` | Show subscription usage, upstream availability and group readiness |
 | `mag keys create --name NAME --group GROUP` | Issue a scoped client key and print its secret once |
+| `mag keys import-litellm --file PATH --group GROUP` | Import scoped credentials from a verified LiteLLM snapshot |
 | `mag keys list` | List key IDs, owner IDs, display names and scopes |
 | `mag keys rotate ID` | Issue a replacement for the same owner and scopes |
 | `mag keys revoke ID` | Remove a client key from the registry |
@@ -135,6 +146,13 @@ mag keys revoke ID
 ```
 
 Creation prints JSON with the key ID, stable owner ID, display name, groups and secret. Capture the secret directly into protected storage. Listing returns metadata through the running service's private Unix socket or reads the registry file when the socket is unavailable. Use `keys rotate ID` to issue a replacement for the same owner and scopes. Install the replacement in the client, verify access and revoke the previous ID. If the previous key was compromised, revoke it as soon as the replacement is secured. If output fails after saving a key, inspect the list before retrying.
+
+Use separate groups for people and production apps. Give each app an ordinary
+stable owner, then issue additional credentials with `keys create --owner ID`.
+Use `--model` and `--allow-service` to narrow each credential. The
+`--service` flag remains available for legacy routing. For credential import,
+owner mapping and preserving existing LiteLLM client URLs through the ingress,
+see [MAG client keys and LiteLLM migration](docs/keys.md).
 
 Conversation bindings use the URL group, authenticated owner ID and thread or session identifier. Display names may repeat. Replacement keys retain the owner's bindings. Keys issued before owner IDs were introduced still authenticate with their original scopes and start a per-key binding namespace. Issue separate owned keys for their users and revoke the legacy keys.
 

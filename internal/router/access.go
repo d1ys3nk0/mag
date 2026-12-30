@@ -3,9 +3,11 @@ package router
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/d1ys3nk0/mag/internal/clientkey"
+	"github.com/d1ys3nk0/mag/internal/proxy"
 )
 
 type keyIdentity struct{}
@@ -29,6 +31,23 @@ func groupPath(path string) (group, normalized string, ok bool) {
 	return group, "/" + suffix, true
 }
 
+// NativeService resolves the first two path components against the group's
+// configured service catalog without consulting caller-supplied headers.
+func (r *Router) NativeService(path string) (group, name, suffix string, ok bool) {
+	group, rest, found := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if !found {
+		return "", "", "", false
+	}
+	name, suffix, _ = strings.Cut(rest, "/")
+	_, configured := r.cfg.Groups[group].Services[name]
+	return group, name, "/" + suffix, name != "v1" && configured
+}
+
+func AllowsService(ctx context.Context, name string) bool {
+	key := AuthenticatedKey(ctx)
+	return key.ID != "" && (key.Services == nil || slices.Contains(key.Services, name))
+}
+
 // RequireKey checks the URL group and current grant before invoking the proxy.
 func (r *Router) RequireKey(keys clientkey.Registry, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -41,6 +60,9 @@ func (r *Router) RequireKey(keys clientkey.Registry, next http.Handler) http.Han
 // AdmitKey returns the authorized request and its key ID, or writes a denial.
 func (r *Router) AdmitKey(keys clientkey.Registry, w http.ResponseWriter, req *http.Request) (*http.Request, string) {
 	group, _, ok := groupPath(req.URL.Path)
+	if !ok {
+		group, _, _, ok = r.NativeService(req.URL.Path)
+	}
 	if _, configured := r.cfg.Groups[group]; !ok || !configured {
 		http.NotFound(w, req)
 		return nil, ""
@@ -51,7 +73,15 @@ func (r *Router) AdmitKey(keys clientkey.Registry, w http.ResponseWriter, req *h
 		if found && strings.EqualFold(scheme, "Bearer") {
 			if key, err := keys.Authenticate(token, group); err == nil && key.ID != "" {
 				ctx := context.WithValue(req.Context(), keyIdentity{}, key)
-				return req.WithContext(ctx), key.ID
+				admitted := proxy.WithModelGrant(req.WithContext(ctx), key.Models)
+				if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+					admitted = proxy.WithWebSocketAuthorization(admitted, func(kind, model string) bool {
+						current, err := keys.Authenticate(token, group)
+						return err == nil && current.ID == key.ID &&
+							(current.Models == nil || kind == "response.cancel" || (kind == "response.create" && slices.Contains(current.Models, model)))
+					})
+				}
+				return admitted, key.ID
 			}
 		}
 	}

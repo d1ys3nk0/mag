@@ -26,7 +26,8 @@ const usage = `Usage:
   mag [--config PATH] auth NAME (--web | --device | --file PATH | --env VARIABLE)
   mag [--config PATH] logout NAME
   mag [--config PATH] status [NAME] [--json]
-  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...] [--service [--legacy-group GROUP]]
+  mag [--config PATH] keys create --name NAME --group GROUP [--group GROUP ...] [--owner ID | --service [--legacy-group GROUP]] [--model MODEL ...] [--allow-service SERVICE ...]
+  mag [--config PATH] keys import-litellm --file PATH --group GROUP [--group GROUP ...] [--model MODEL ...] [--allow-service SERVICE ...]
   mag keys rotate ID
   mag keys list
   mag keys revoke ID
@@ -162,6 +163,11 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		secretNames := []string{cfg.Metrics.BearerTokenEnv}
 		for _, u := range cfg.Upstreams {
 			secretNames = append(secretNames, u.APIKeyEnv)
+		}
+		for _, group := range cfg.Groups {
+			for _, service := range group.Services {
+				secretNames = append(secretNames, service.APIKeyEnv)
+			}
 		}
 		return s.Client.Login(chatgpt.WithLoginSecretNames(ctx, secretNames), method, source)
 	}

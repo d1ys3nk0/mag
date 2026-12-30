@@ -68,31 +68,40 @@ Use the proxy address as the scrape target and supply the bearer token. MAG
 locks the socket path while running, refuses active sockets and non-socket
 files, and removes stale sockets after a refused connection.
 
-## Inference
+## Gateway requests
 
-These metrics cover ChatGPT and self-hosted inference. Each `mag_key_*`
+These metrics cover ChatGPT, self-hosted inference and native services. Each `mag_key_*`
 family in this table has a matching `mag_owner_*` family with the same suffix.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `mag_key_requests_total` | Counter | Forwarded HTTP Responses and compact requests, and WebSocket `response.create` turns. |
+| `mag_key_requests_total` | Counter | Authenticated HTTP operations and WebSocket application events. |
 | `mag_key_websocket_connections_total` | Counter | WebSocket connection attempts. A successful upgrade can carry zero or more turns. |
 | `mag_key_request_duration_seconds` | Histogram | Observed request duration in seconds. |
 | `mag_key_time_to_first_token_seconds` | Histogram | Time to the first nonempty text, refusal, reasoning or tool-argument delta from upstream. JSON responses and streams with no observed token contribute no observation. |
 | `mag_key_tokens_total` | Counter | Provider-reported tokens by `token_kind`. |
-| `mag_key_usage_missing_total` | Counter | Turns without reported usage, including interrupted streams. |
+| `mag_key_usage_missing_total` | Counter | Requests with missing usage and no token counts, including interrupted generation streams. |
+| `mag_key_request_bytes_total` | Counter | Observed payload bytes by `direction` (`input` or `output`). |
+| `mag_key_consumption_total` | Counter | Observed synchronous consumption by `unit`, such as `texts` or `audio_seconds`. |
+| `mag_key_consumption_unknown_total` | Counter | Requests missing an expected measurement by `unit`. |
 
 All rows carry `owner_id`, `identity` (`direct`, `service` or `legacy`) and
-`outcome` (`success`, `error` or `canceled`). The key families also carry
-`key_id` and `key_alias`. Use non-secret display aliases. Owner families sum
+`outcome` (for example `success`, `denied`, `error` or `canceled`). The key
+families also carry `key_id`. OpenAI rows include `key_alias`. Use non-secret display aliases. Owner families sum
 keys with a stable owner ID, including retired keys. Choose one family when
 calculating a total. Service-key metrics cover traffic at the MAG boundary.
 The service that issues individual credentials tracks their usage.
 
-All rows except WebSocket connections also carry `transport` (`http` or
-`websocket`) and `model`. MAG uses configured upstream IDs and literal
-allowlist entries as request model labels, with provider-reported models when
-available and `_unknown` when attribution is unavailable.
+New request rows carry `group`, `operation`, `status`, and `transport`
+(`http` or `websocket`). Use `status="0"` for operations without an HTTP
+response code, such as a WebSocket turn. Native requests carry `service`.
+Inference rows use configured upstream IDs and literal allowlists as request
+model labels, provider-reported model IDs when available and `_unknown` when
+attribution is unavailable. Requests that fail authentication have no
+attributed identity. HTTP byte counters cover body bytes MAG reads and writes,
+including partial transfers. WebSocket byte counters cover observed
+application message payloads associated with turns. They exclude TLS framing,
+HTTP headers and WebSocket control traffic.
 
 The `token_kind` values are `input`, `cached_input`, `output` and `reasoning`.
 Cached input is part of input, and reasoning is part of output. Omitted usage
@@ -100,7 +109,23 @@ fields produce no token sample. MAG observes JSON and events up to 1 MiB and
 forwards data independently of this observation limit. Histograms expose the
 classic `_bucket`, `_sum` and `_count` series.
 
-MAG keeps inference aggregates in `usage-totals.json` under `MAG_HOME`.
+Native job reconciliation uses its durable ledger for
+`mag_key_completed_jobs_total`, `mag_key_completed_consumption_total`, and
+`mag_key_completed_consumption_unknown_total`. They attribute terminal work
+to the submitting owner and key. Each family also has a `mag_owner_`
+counter across the owner's keys. Request metrics count submission, polling,
+cancellation and download traffic. Repeated polls and downloads do not add
+completed consumption. `mag_key_job_accounting_gaps` and
+`mag_owner_job_accounting_gaps` are gauges of outstanding ambiguous
+submissions and unreconciled outcomes. `mag_service_jobs_scrape_success`
+indicates whether a scrape read the ledger successfully. Consult the
+per-unit gaps when interpreting totals. For example, a confirmed MinerU
+completion without pages contributes a document and one missing pages
+measurement.
+
+Request and consumption metrics are available with session history disabled.
+
+MAG keeps request and synchronous consumption aggregates in `usage-totals.json` under `MAG_HOME`.
 Keep the same state across restarts and upgrades and back it up with MAG
 stopped. MAG commits completed observations to disk under a writer lock. An
 interrupted process can lose work that did not reach a terminal response or

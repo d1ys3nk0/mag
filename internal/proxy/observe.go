@@ -22,18 +22,33 @@ const observationLimit = 1 << 20
 type Recorder func(context.Context, metrics.Event)
 
 type turn struct {
-	start               time.Time
-	first               time.Duration
-	model               string
-	usage               map[string]uint64
-	outcome             string
-	session             *metrics.Session
-	group, subscription string
+	start                                           time.Time
+	first                                           time.Duration
+	model                                           string
+	usage                                           map[string]uint64
+	outcome                                         string
+	session                                         *metrics.Session
+	group, subscription                             string
+	operation                                       string
+	status                                          int
+	bytesIn, bytesOut                               uint64
+	consumption                                     map[string]float64
+	embeddingTexts                                  float64
+	hasEmbeddingTexts, connection, compatMonitoring bool
 }
 
 type usageEnvelope struct {
-	Input        *uint64 `json:"input_tokens"`
-	Output       *uint64 `json:"output_tokens"`
+	Input         *uint64  `json:"input_tokens"`
+	Output        *uint64  `json:"output_tokens"`
+	Prompt        *uint64  `json:"prompt_tokens"`
+	Completion    *uint64  `json:"completion_tokens"`
+	Seconds       *float64 `json:"seconds"`
+	PromptDetails struct {
+		Cached *uint64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionDetails struct {
+		Reasoning *uint64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 	InputDetails struct {
 		Cached *uint64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
@@ -43,10 +58,12 @@ type usageEnvelope struct {
 }
 
 type responseObservation struct {
-	ID     string         `json:"id"`
-	Model  string         `json:"model"`
-	Status string         `json:"status"`
-	Usage  *usageEnvelope `json:"usage"`
+	ID       string          `json:"id"`
+	Model    string          `json:"model"`
+	Status   string          `json:"status"`
+	Error    json.RawMessage `json:"error"`
+	Duration *float64        `json:"duration"`
+	Usage    *usageEnvelope  `json:"usage"`
 }
 
 type responseEvent struct {
@@ -56,7 +73,7 @@ type responseEvent struct {
 	Response   responseObservation `json:"response"`
 }
 
-var metricModel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$`)
+var metricModel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$`)
 
 func (t *turn) observe(e responseEvent) bool {
 	if t.first == 0 && e.Delta != "" && (e.Type == "response.output_text.delta" ||
@@ -82,18 +99,67 @@ func (t *turn) response(r responseObservation) {
 	if t.model == "" && metricModel.MatchString(r.Model) {
 		t.model = r.Model
 	}
+	if t.operation == "transcriptions" && r.Duration != nil && *r.Duration >= 0 {
+		t.addConsumption("audio_seconds", *r.Duration)
+	}
 	if r.Usage == nil {
 		return
 	}
-	for name, v := range map[string]*uint64{"input": r.Usage.Input, "output": r.Usage.Output, "cached_input": r.Usage.InputDetails.Cached, "reasoning": r.Usage.OutputDetails.Reasoning} {
-		if v == nil {
-			continue
-		}
-		if t.usage == nil {
-			t.usage = make(map[string]uint64)
-		}
-		t.usage[name] = *v
+	u := r.Usage
+	if t.operation == "transcriptions" && u.Seconds != nil && *u.Seconds >= 0 {
+		t.addConsumption("audio_seconds", *u.Seconds)
 	}
+	for name, values := range map[string][]*uint64{
+		"input":        {u.Input, u.Prompt},
+		"output":       {u.Output, u.Completion},
+		"cached_input": {u.InputDetails.Cached, u.PromptDetails.Cached},
+		"reasoning":    {u.OutputDetails.Reasoning, u.CompletionDetails.Reasoning},
+	} {
+		for _, v := range values {
+			if v == nil {
+				continue
+			}
+			if t.usage == nil {
+				t.usage = make(map[string]uint64)
+			}
+			t.usage[name] = *v
+			break
+		}
+	}
+
+}
+
+func (t *turn) addConsumption(unit string, value float64) {
+	if t.consumption == nil {
+		t.consumption = make(map[string]float64)
+	}
+	t.consumption[unit] = value
+}
+
+func (t *turn) missingUsage() []string {
+	var missing []string
+	switch t.operation {
+	case "responses", "compact", "chat_completions", "response.create":
+		for _, kind := range []string{"input", "output", "cached_input"} {
+			if _, observed := t.usage[kind]; !observed {
+				missing = append(missing, kind+"_tokens")
+			}
+		}
+	case "embeddings":
+		if t.hasEmbeddingTexts && t.outcome == "success" {
+			t.addConsumption("texts", t.embeddingTexts)
+		} else {
+			missing = append(missing, "texts")
+		}
+		if _, observed := t.usage["input"]; !observed {
+			missing = append(missing, "input_tokens")
+		}
+	case "transcriptions":
+		if _, observed := t.consumption["audio_seconds"]; !observed {
+			missing = append(missing, "audio_seconds")
+		}
+	}
+	return missing
 }
 
 func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback string) {
@@ -109,7 +175,12 @@ func (t *turn) finish(ctx context.Context, rec Recorder, transport, fallback str
 	if t.session != nil {
 		t.session.Started = t.start
 	}
-	rec(ctx, metrics.Event{Group: t.group, Subscription: t.subscription, Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
+	var missing []string
+	if t.outcome != "denied" {
+		missing = t.missingUsage()
+	}
+	rec(ctx, metrics.Event{Operation: t.operation, Status: t.status, Connection: t.connection, BytesIn: t.bytesIn, BytesOut: t.bytesOut,
+		Consumption: t.consumption, Unknown: missing, Group: t.group, Subscription: t.subscription, Session: t.session, Model: t.model, Transport: transport, Outcome: t.outcome,
 		Usage: t.usage, Duration: time.Since(t.start), FirstToken: t.first})
 }
 
@@ -242,6 +313,18 @@ func (b *observedBody) sseLine(line []byte) {
 			if b.quota != nil {
 				b.quota(b.data)
 			}
+			if b.turn.operation == "chat_completions" {
+				var response responseObservation
+				if json.Unmarshal(b.data, &response) == nil {
+					b.turn.response(response)
+					if len(response.Error) != 0 && !bytes.Equal(response.Error, []byte("null")) {
+						b.turn.outcome = "error"
+					}
+				} else if bytes.Equal(bytes.TrimSpace(b.data), []byte("[DONE]")) {
+					b.turn.outcome = "success"
+					b.terminal()
+				}
+			}
 			var event responseEvent
 			if json.Unmarshal(b.data, &event) == nil {
 				if b.turn.observe(event) {
@@ -274,6 +357,9 @@ func (b *observedBody) observeJSON() {
 		return
 	}
 	b.turn.response(response)
+	if len(response.Error) != 0 && !bytes.Equal(response.Error, []byte("null")) {
+		b.turn.outcome = "error"
+	}
 	switch response.Status {
 	case "failed", "incomplete":
 		b.turn.outcome = "error"
@@ -327,7 +413,7 @@ func (s *wsObservation) start(payload []byte) bool {
 	if !listedModel(s.models, model) {
 		model = ""
 	}
-	t := &wsTurn{turn: turn{start: time.Now(), model: model, group: s.group, subscription: s.subscription}}
+	t := &wsTurn{turn: turn{start: time.Now(), model: model, group: s.group, subscription: s.subscription, operation: "response.create", bytesIn: uint64(len(payload))}}
 	if s.metadata != nil {
 		metadata := s.metadata.parse(payload)
 		if metadata.warmup {
@@ -392,6 +478,7 @@ func (s *wsObservation) observe(payload []byte) {
 		return
 	}
 	t := s.pending[index]
+	t.bytesOut += uint64(len(payload))
 	if event.Type == "response.created" {
 		t.responseID = id
 	}

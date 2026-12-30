@@ -312,3 +312,85 @@ func TestSingleSubscriptionWebSocketBindsFrameIdentityToOwner(t *testing.T) {
 		t.Fatalf("upstream received %d frames, want 4", got)
 	}
 }
+
+func TestWebSocketModelGrantAppliesToEveryTurn(t *testing.T) {
+	var frames atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		socket, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.Close()
+		for {
+			kind, data, err := socket.ReadMessage()
+			if err != nil {
+				return
+			}
+			frames.Add(1)
+			if socket.WriteMessage(kind, data) != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, subscriptions := range [][]string{{"one"}, {"one", "two"}} {
+		t.Run(strings.Join(subscriptions, "-"), func(t *testing.T) {
+			root := t.TempDir()
+			keys := clientkey.Open(root)
+			_, token, err := keys.CreateScoped("App", clientkey.Grant{Groups: []string{"apps"}, Models: []string{"allowed"}}, false, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources := make(map[string]*subscription.Subscription)
+			for _, name := range subscriptions {
+				sources[name] = &subscription.Subscription{Client: &accessSource{fake: fake{name}, target: target}}
+			}
+			cfg := &config.Config{Groups: map[string]config.Group{"apps": {Subscriptions: subscriptions}}}
+			r := router.New(cfg, &subscription.Registry{Root: root, Subscriptions: sources})
+			server := httptest.NewServer(r.RequireKey(keys, proxy.NewRouter(r.Resolve, "")))
+			defer server.Close()
+			dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+			connect := func() *websocket.Conn {
+				t.Helper()
+				ws, _, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/apps/v1/responses", http.Header{"Authorization": {"Bearer " + token}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+				return ws
+			}
+			before := frames.Load()
+			ws := connect()
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"hidden"}`)); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = ws.ReadMessage()
+			_ = ws.Close()
+			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) || frames.Load() != before {
+				t.Fatalf("denied first frame reached upstream: %v", err)
+			}
+			ws = connect()
+			defer ws.Close()
+			const allowed = `{"type":"response.create","model":"allowed"}`
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(allowed)); err != nil {
+				t.Fatal(err)
+			}
+			if _, echoed, err := ws.ReadMessage(); err != nil || string(echoed) != allowed {
+				t.Fatalf("allowed turn: %s %v", echoed, err)
+			}
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"hidden"}`)); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = ws.ReadMessage()
+			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) || frames.Load() != before+1 {
+				t.Fatalf("denied later frame reached upstream: %v", err)
+			}
+		})
+	}
+}

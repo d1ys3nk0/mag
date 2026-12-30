@@ -12,15 +12,22 @@ import (
 )
 
 type keyConnection struct{}
+type keyLifecycleContext struct{}
+
+func keyLifecycle(ctx context.Context) context.Context {
+	lifecycle, _ := ctx.Value(keyLifecycleContext{}).(context.Context)
+	return lifecycle
+}
 
 func keyConnContext(ctx context.Context, conn net.Conn) context.Context {
 	return context.WithValue(ctx, keyConnection{}, conn)
 }
 
 type keyOperation struct {
-	cancel context.CancelFunc
-	conn   net.Conn
-	done   chan struct{}
+	cancel          context.CancelFunc
+	cancelLifecycle context.CancelFunc
+	conn            net.Conn
+	done            chan struct{}
 }
 
 type keyGate struct {
@@ -50,13 +57,15 @@ func (g *keyGate) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	conn, _ := ctx.Value(keyConnection{}).(net.Conn)
-	op := &keyOperation{cancel: cancel, conn: conn, done: make(chan struct{})}
+	lifecycle, cancelLifecycle := context.WithCancel(context.Background())
+	op := &keyOperation{cancel: cancel, cancelLifecycle: cancelLifecycle, conn: conn, done: make(chan struct{})}
 	if g.active[id] == nil {
 		g.active[id] = make(map[*keyOperation]struct{})
 	}
 	g.active[id][op] = struct{}{}
 	g.mu.Unlock()
 	defer func() {
+		cancelLifecycle()
 		cancel()
 		g.mu.Lock()
 		delete(g.active[id], op)
@@ -66,7 +75,7 @@ func (g *keyGate) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		close(op.done)
 		g.mu.Unlock()
 	}()
-	g.handler.ServeHTTP(w, req.WithContext(ctx))
+	g.handler.ServeHTTP(w, req.WithContext(context.WithValue(ctx, keyLifecycleContext{}, lifecycle)))
 }
 
 func (g *keyGate) revoke(id string) error {
@@ -95,6 +104,7 @@ func (g *keyGate) revoke(id string) error {
 }
 
 func (op *keyOperation) stop() {
+	op.cancelLifecycle()
 	op.cancel()
 	if op.conn != nil {
 		_ = op.conn.Close()

@@ -3,10 +3,12 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
@@ -16,7 +18,45 @@ const maxPayload = 64 << 20
 
 type modelPolicy interface{ Allows(string) bool }
 
-func inspectRequest(r *http.Request, policy modelPolicy, modelID *string, decode bool) int {
+type modelGrantKey struct{}
+
+// WithModelGrant binds a key's model allowlist to an already authenticated request.
+func WithModelGrant(r *http.Request, models []string) *http.Request {
+	if models == nil {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), modelGrantKey{}, models))
+}
+
+type websocketAuthorizationKey struct{}
+
+// WithWebSocketAuthorization rechecks admission before forwarding each event.
+func WithWebSocketAuthorization(r *http.Request, allowed func(string, string) bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), websocketAuthorizationKey{}, allowed))
+}
+
+func authorizedFrame(r *http.Request, payload []byte) bool {
+	allowed, ok := r.Context().Value(websocketAuthorizationKey{}).(func(string, string) bool)
+	if !ok {
+		return true
+	}
+	model, _ := fieldString(payload, "model")
+	kind, _ := fieldString(payload, "type")
+	return allowed(kind, model)
+}
+
+type modelGrant struct {
+	group modelPolicy
+	key   []string
+}
+
+func (g modelGrant) Allows(id string) bool {
+	return slices.Contains(g.key, id) && (g.group == nil || g.group.Allows(id))
+}
+
+func (g modelGrant) Lists(id string) bool { return g.Allows(id) }
+
+func inspectRequest(r *http.Request, policy modelPolicy, modelID *string, decode bool, inspected ...func([]byte)) int {
 	enc := r.Header.Values("Content-Encoding")
 	if len(enc) > 1 {
 		return http.StatusUnsupportedMediaType
@@ -73,6 +113,9 @@ func inspectRequest(r *http.Request, policy modelPolicy, modelID *string, decode
 	if modelID != nil {
 		*modelID = model
 	}
+	for _, observe := range inspected {
+		observe(decoded)
+	}
 	if decode {
 		raw = decoded
 		r.Header.Del("Content-Encoding")
@@ -104,8 +147,8 @@ func fieldString(data []byte, field string) (string, bool) {
 		if dec.Decode(&raw) != nil {
 			return "", false
 		}
-		if key == field {
-			if found || json.Unmarshal(raw, &value) != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if strings.EqualFold(key, field) {
+			if key != field || found || json.Unmarshal(raw, &value) != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 				return "", false
 			}
 			found = true

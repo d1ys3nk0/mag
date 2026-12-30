@@ -35,6 +35,11 @@ type Event struct {
 	Identity
 	Model, Transport, Outcome string
 	Group, Subscription       string
+	ServiceName, Operation    string
+	Status                    int
+	BytesIn, BytesOut         uint64
+	Consumption               map[string]float64
+	Unknown                   []string
 	Connection                bool
 	Usage                     map[string]uint64
 	Duration, FirstToken      time.Duration
@@ -43,8 +48,10 @@ type Event struct {
 
 type series struct {
 	Identity
-	Model, Transport, Outcome string
-	Connection                bool
+	Model, Transport, Outcome     string
+	Connection                    bool
+	Group, ServiceName, Operation string
+	Status                        int
 }
 
 var thresholds = [...]float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
@@ -76,6 +83,9 @@ func (h *histogram) merge(other histogram) {
 type totals struct {
 	Requests, Missing    uint64
 	Tokens               map[string]uint64
+	Consumption          map[string]float64
+	Unknown              map[string]uint64
+	BytesIn, BytesOut    uint64
 	Duration, FirstToken histogram
 }
 
@@ -88,6 +98,20 @@ func (t *totals) merge(other totals) {
 	for kind, count := range other.Tokens {
 		t.Tokens[kind] += count
 	}
+	for unit, count := range other.Consumption {
+		if t.Consumption == nil {
+			t.Consumption = make(map[string]float64)
+		}
+		t.Consumption[unit] += count
+	}
+	for unit, count := range other.Unknown {
+		if t.Unknown == nil {
+			t.Unknown = make(map[string]uint64)
+		}
+		t.Unknown[unit] += count
+	}
+	t.BytesIn += other.BytesIn
+	t.BytesOut += other.BytesOut
 	t.Duration.merge(other.Duration)
 	t.FirstToken.merge(other.FirstToken)
 }
@@ -179,11 +203,12 @@ func (s *Store) Record(e Event) error {
 	if s.blocked {
 		return errors.New("usage totals writer unavailable")
 	}
-	k := series{Identity: e.Identity, Model: e.Model, Transport: e.Transport, Outcome: e.Outcome, Connection: e.Connection}
+	k := series{Identity: e.Identity, Model: e.Model, Transport: e.Transport, Outcome: e.Outcome, Connection: e.Connection,
+		Group: e.Group, ServiceName: e.ServiceName, Operation: e.Operation, Status: e.Status}
 	next := s.values[k]
 	next.Requests++
 	next.Tokens = maps.Clone(next.Tokens)
-	if e.Usage == nil && !e.Connection {
+	if e.Usage == nil && (len(e.Unknown) != 0 || (e.Operation == "" && !e.Connection)) {
 		next.Missing++
 	}
 	if next.Tokens == nil && e.Usage != nil {
@@ -192,9 +217,23 @@ func (s *Store) Record(e Event) error {
 	for kind, count := range e.Usage {
 		next.Tokens[kind] += count
 	}
-	if !e.Connection {
-		next.Duration.add(e.Duration.Seconds())
+	next.Consumption = maps.Clone(next.Consumption)
+	next.Unknown = maps.Clone(next.Unknown)
+	next.BytesIn += e.BytesIn
+	next.BytesOut += e.BytesOut
+	for unit, value := range e.Consumption {
+		if next.Consumption == nil {
+			next.Consumption = make(map[string]float64)
+		}
+		next.Consumption[unit] += value
 	}
+	for _, unit := range e.Unknown {
+		if next.Unknown == nil {
+			next.Unknown = make(map[string]uint64)
+		}
+		next.Unknown[unit]++
+	}
+	next.Duration.add(e.Duration.Seconds())
 	if e.FirstToken > 0 {
 		next.FirstToken.add(e.FirstToken.Seconds())
 	}
@@ -288,7 +327,7 @@ func (s *Store) write(w io.Writer) {
 		writeTotals(&out, "mag_owner_", k, v)
 	}
 	for _, prefix := range []string{"mag_key_", "mag_owner_"} {
-		for _, name := range []string{"requests_total", "usage_missing_total", "tokens_total", "websocket_connections_total"} {
+		for _, name := range []string{"requests_total", "usage_missing_total", "tokens_total", "websocket_connections_total", "request_bytes_total", "consumption_total", "consumption_unknown_total"} {
 			fmt.Fprintf(w, "# TYPE %s%s counter\n", prefix, name)
 		}
 		for _, name := range []string{"request_duration_seconds", "time_to_first_token_seconds"} {
@@ -321,13 +360,44 @@ func writeTotals(w io.Writer, prefix string, k series, t totals) {
 	if k.KeyID != "" {
 		labels["key_id"], labels["key_alias"] = k.KeyID, k.Alias
 	}
+	if k.Group != "" {
+		labels["group"] = k.Group
+	}
+	if k.ServiceName != "" {
+		labels["service"] = k.ServiceName
+	}
+	if k.Operation != "" {
+		labels["operation"] = k.Operation
+		labels["status"] = strconv.Itoa(k.Status)
+	}
+	if !k.Connection || k.Operation != "" {
+		labels["model"], labels["transport"] = k.Model, k.Transport
+	}
 	if k.Connection {
 		sample(w, prefix+"websocket_connections_total", strconv.FormatUint(t.Requests, 10), labels)
+	} else {
+		sample(w, prefix+"requests_total", strconv.FormatUint(t.Requests, 10), labels)
+		sample(w, prefix+"usage_missing_total", strconv.FormatUint(t.Missing, 10), labels)
+	}
+	if k.Operation != "" {
+		for direction, n := range map[string]uint64{"input": t.BytesIn, "output": t.BytesOut} {
+			labels["direction"] = direction
+			sample(w, prefix+"request_bytes_total", strconv.FormatUint(n, 10), labels)
+		}
+		delete(labels, "direction")
+	}
+	for unit, n := range t.Consumption {
+		labels["unit"] = unit
+		sample(w, prefix+"consumption_total", strconv.FormatFloat(n, 'g', -1, 64), labels)
+	}
+	for unit, n := range t.Unknown {
+		labels["unit"] = unit
+		sample(w, prefix+"consumption_unknown_total", strconv.FormatUint(n, 10), labels)
+	}
+	delete(labels, "unit")
+	if k.Connection && k.Operation == "" {
 		return
 	}
-	labels["model"], labels["transport"] = k.Model, k.Transport
-	sample(w, prefix+"requests_total", strconv.FormatUint(t.Requests, 10), labels)
-	sample(w, prefix+"usage_missing_total", strconv.FormatUint(t.Missing, 10), labels)
 	for kind, n := range t.Tokens {
 		labels["token_kind"] = kind
 		sample(w, prefix+"tokens_total", strconv.FormatUint(n, 10), labels)
@@ -335,6 +405,63 @@ func writeTotals(w io.Writer, prefix string, k series, t totals) {
 	delete(labels, "token_kind")
 	writeHistogram(w, prefix+"request_duration_seconds", labels, t.Duration)
 	writeHistogram(w, prefix+"time_to_first_token_seconds", labels, t.FirstToken)
+}
+
+// CompletedUsage contains cumulative asynchronous job consumption.
+type CompletedUsage struct {
+	Group, Service, Owner, KeyID, Outcome string
+	Units, Missing                        map[string]float64
+	Count                                 float64
+}
+
+func WriteCompletedUsage(w io.Writer, rows []CompletedUsage) {
+	type dimension struct{ group, service, owner, key, outcome, unit, metric string }
+	values := make(map[dimension]float64)
+	for _, e := range []struct{ metric, kind string }{
+		{"completed_jobs_total", "counter"},
+		{"job_accounting_gaps", "gauge"},
+		{"completed_consumption_total", "counter"},
+		{"completed_consumption_unknown_total", "counter"},
+	} {
+		for _, prefix := range []string{"mag_key_", "mag_owner_"} {
+			fmt.Fprintf(w, "# TYPE %s%s %s\n", prefix, e.metric, e.kind)
+		}
+	}
+	for _, row := range rows {
+		add := func(metric, unit string, value float64) {
+			d := dimension{row.Group, row.Service, row.Owner, row.KeyID, row.Outcome, unit, metric}
+			values[d] += value
+			if d.owner != "" && d.key != "" {
+				d.key = ""
+				values[d] += value
+			}
+		}
+		if row.Outcome == "unknown" {
+			for unit, count := range row.Missing {
+				add("job_accounting_gaps", unit, count)
+			}
+			continue
+		}
+		add("completed_jobs_total", "", row.Count)
+		for unit, value := range row.Units {
+			add("completed_consumption_total", unit, value)
+		}
+		for unit, count := range row.Missing {
+			add("completed_consumption_unknown_total", unit, count)
+		}
+	}
+	for d, n := range values {
+		labels := map[string]string{"group": d.group, "service": d.service, "owner_id": d.owner, "outcome": d.outcome}
+		if d.unit != "" {
+			labels["unit"] = d.unit
+		}
+		prefix := "mag_owner_"
+		if d.key != "" {
+			labels["key_id"] = d.key
+			prefix = "mag_key_"
+		}
+		sample(w, prefix+d.metric, strconv.FormatFloat(n, 'g', -1, 64), labels)
+	}
 }
 
 func writeHistogram(w io.Writer, name string, labels map[string]string, h histogram) {

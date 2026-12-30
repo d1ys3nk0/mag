@@ -91,6 +91,54 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: unauthorized", http.StatusUnauthorized)
 		return
 	}
+	var observed *turn
+	var body *observedBody
+	var capture *capturedRequest
+	var session sessionObservation
+	var monitorForwarded, websocketHandled bool
+	websocketRequest := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	if h.record != nil {
+		observed = &turn{start: time.Now(), operation: pathOperation(r.URL.Path)}
+		writer := &countedResponse{ResponseWriter: w}
+		w = writer
+		incoming := &countedBody{ReadCloser: r.Body}
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = incoming
+		}
+		defer func() {
+			if websocketHandled {
+				return
+			}
+			outcome := "error"
+			switch {
+			case r.Context().Err() != nil || (body != nil && !body.eof && body.readError == nil && observed.outcome == ""):
+				outcome = "canceled"
+				observed.outcome = outcome
+			case body != nil && body.readError != nil:
+				observed.outcome = "error"
+			case writer.status >= 400 && writer.status < 500:
+				if writer.status == http.StatusForbidden || writer.status == http.StatusUnauthorized {
+					outcome = "denied"
+				}
+			case writer.status >= 200 && writer.status < 400 && (body == nil || !body.sse):
+				outcome = "success"
+			}
+			if monitorForwarded {
+				metadata := session.parse(capture.payload())
+				if observed.compatMonitoring || !metadata.warmup {
+					observed.session = &metadata.Session
+				}
+			}
+			observed.status = writer.status
+			observed.bytesIn, observed.bytesOut = incoming.bytes.Load(), writer.bytes
+			if websocketRequest {
+				observed.connection = true
+				observed.finish(r.Context(), h.record, "websocket", outcome)
+				return
+			}
+			observed.finish(r.Context(), h.record, "http", outcome)
+		}()
+	}
 	// Absolute-form requests and ambiguous encodings are never interpreted as destinations.
 	if r.URL.IsAbs() || r.URL.Host != "" || r.URL.RawPath != "" || strings.Contains(r.URL.Path, "//") || strings.Contains(r.URL.Path, "\\") {
 		http.Error(w, "mag: invalid request target", http.StatusBadRequest)
@@ -105,6 +153,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(code), code)
 		return
 	}
+	if grant, ok := r.Context().Value(modelGrantKey{}).([]string); ok {
+		route.Models = modelGrant{group: route.Models, key: grant}
+	}
 	if upgrade := r.Header.Get("Upgrade"); upgrade != "" && (r.Method != http.MethodGet || route.Path != "/v1/responses" || !strings.EqualFold(upgrade, "websocket")) {
 		http.Error(w, "mag: unsupported upgrade", http.StatusBadRequest)
 		return
@@ -113,40 +164,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mag: Responses API compatibility mode is HTTP-only", http.StatusBadRequest)
 		return
 	}
+	if route.Path == "/v1/responses" && r.Method == http.MethodGet && !websocketRequest && route.Models != nil {
+		http.Error(w, "mag: WebSocket upgrade required", http.StatusMethodNotAllowed)
+		return
+	}
 	generationRequest := r.Method == http.MethodPost
 	chat := generationRequest && route.Path == "/v1/chat/completions"
 	responses := generationRequest && route.Path == "/v1/responses"
 	compact := generationRequest && route.Path == "/v1/responses/compact"
 	localOperation := route.Path == "/v1/embeddings" || route.Path == "/v1/audio/transcriptions"
-	var observed *turn
-	var body *observedBody
-	var recorded, monitorForwarded bool
-	var capture *capturedRequest
-	var session sessionObservation
-	finish := func(outcome string) {
-		if !recorded {
-			if monitorForwarded {
-				metadata := session.parse(capture.payload())
-				if route.ResponsesHTTPCompat || !metadata.warmup {
-					observed.session = &metadata.Session
-				}
-			}
-			observed.finish(r.Context(), h.record, "http", outcome)
-			recorded = true
-		}
-	}
-	if h.record != nil && (responses || compact || chat) {
-		observed = &turn{start: time.Now()}
-		defer func() {
-			outcome := "error"
-			if r.Context().Err() != nil {
-				outcome = "canceled"
-			} else if body != nil && !body.eof && body.readError == nil {
-				outcome = "canceled"
-			}
-			finish(outcome)
-		}()
-	}
 	if route.Local != nil && route.Path == "/v1/models" {
 		h.discover(w, r, route)
 		return
@@ -154,7 +180,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var model string
 	responsesCompat := responses && (route.ResponsesHTTPCompat || (route.GroupAPI && !isCodexRequest(r)))
 	if route.Local != nil && generationRequest {
-		if status := inspectLocalRequest(r, route.Models, &model); status != 0 {
+		if status := inspectLocalRequest(r, route.Models, &model, func(data []byte) {
+			if observed != nil && route.Path == "/v1/embeddings" {
+				observed.embeddingTexts, observed.hasEmbeddingTexts = embeddingTexts(data)
+			}
+		}); status != 0 {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
@@ -217,6 +247,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if route.DeferredWebSocket && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 		len(r.Header.Values("Thread-Id")) == 0 && len(r.Header.Values("Session-Id")) == 0 {
+		websocketHandled = true
 		h.restrictedWebSocket(w, r, target, nil, nil, 0, route, true)
 		return
 	}
@@ -262,6 +293,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if (route.Models != nil || h.record != nil || route.BindWebSocketFrames) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		websocketHandled = true
 		h.restrictedWebSocket(w, r, target, auth, source, generation, route, false)
 		return
 	}
@@ -271,6 +303,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			capture = captureRequest(r)
 		}
 		monitorForwarded = true
+		observed.compatMonitoring = route.ResponsesHTTPCompat
 	}
 	var upgraded *upgradeBody
 	p := &httputil.ReverseProxy{
@@ -331,8 +364,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			_, tracksQuota := source.(interface{ QuotaRejected(time.Time) })
-			if response.StatusCode >= 200 && response.StatusCode < 300 && (observed != nil || (tracksQuota && (chat || responses || compact))) {
-				body = observeBody(response, observed, func() { finish("success") })
+			if response.StatusCode >= 200 && response.StatusCode < 300 && ((observed != nil && route.Path != "/v1/models") || (tracksQuota && (chat || responses || compact))) {
+				body = observeBody(response, observed, nil)
 				if tracksQuota {
 					observeQuota(body, source)
 				}

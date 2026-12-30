@@ -20,6 +20,8 @@ func keys(configPath string, args []string, out io.Writer) error {
 	switch command {
 	case "create":
 		return createKey(configPath, args, out)
+	case "import-litellm":
+		return importLiteLLM(configPath, args, out)
 	case "list":
 		if len(args) != 0 {
 			return invalid
@@ -58,39 +60,59 @@ func createKey(configPath string, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("keys create", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	name := flags.String("name", "", "")
+	owner := flags.String("owner", "", "")
 	service := flags.Bool("service", false, "")
 	legacyGroup := flags.String("legacy-group", "", "")
-	var groups []string
-	flags.Func("group", "", func(group string) error {
-		groups = append(groups, group)
-		return nil
-	})
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || len(groups) == 0 {
+	grant := registerKeyGrantFlags(flags)
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || len(grant.Groups) == 0 {
 		return errors.New("keys create requires --name NAME and one or more --group GROUP")
 	}
-	if *legacyGroup != "" && (!*service || len(groups) != 1) {
+	if *legacyGroup != "" && (!*service || len(grant.Groups) != 1) {
 		return errors.New("legacy group requires a service key with exactly one group scope")
 	}
-	cfg, err := config.Load(configPath)
+	if *owner != "" && *service {
+		return errors.New("keys create --owner accepts personal owners; use rotate for a service key")
+	}
+	registry, err := keyRegistry(configPath, grant)
 	if err != nil {
 		return err
 	}
-	for _, group := range groups {
+	if *owner != "" {
+		key, secret, err := registry.IssueOwned(*owner, *name, *grant)
+		return writeIssuedKey(out, key, secret, err)
+	}
+	key, secret, err := registry.CreateScoped(*name, *grant, *service, *legacyGroup)
+	return writeIssuedKey(out, key, secret, err)
+}
+
+func registerKeyGrantFlags(flags *flag.FlagSet) *clientkey.Grant {
+	grant := &clientkey.Grant{}
+	for name, values := range map[string]*[]string{
+		"group": &grant.Groups, "model": &grant.Models, "allow-service": &grant.Services,
+	} {
+		flags.Func(name, "", func(value string) error {
+			*values = append(*values, value)
+			return nil
+		})
+	}
+	return grant
+}
+
+func keyRegistry(configPath string, grant *clientkey.Grant) (clientkey.Registry, error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return clientkey.Registry{}, err
+	}
+	for _, group := range grant.Groups {
 		if _, ok := cfg.Groups[group]; !ok {
-			return errors.New("key scope is not a configured group")
+			return clientkey.Registry{}, errors.New("key scope is not a configured group")
 		}
 	}
 	root, err := subscription.StateRoot()
 	if err != nil {
-		return err
+		return clientkey.Registry{}, err
 	}
-	registry := clientkey.Open(root)
-	if *service {
-		key, secret, err := registry.CreateService(*name, groups, *legacyGroup)
-		return writeIssuedKey(out, key, secret, err)
-	}
-	key, secret, err := registry.Create(*name, groups)
-	return writeIssuedKey(out, key, secret, err)
+	return clientkey.Open(root), nil
 }
 
 func writeIssuedKey(out io.Writer, key clientkey.Key, secret string, err error) error {

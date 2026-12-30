@@ -10,9 +10,9 @@ import (
 )
 
 // inspectLocalRequest authorizes the model while preserving the original request body.
-func inspectLocalRequest(r *http.Request, policy modelPolicy, modelID *string) int {
+func inspectLocalRequest(r *http.Request, policy modelPolicy, modelID *string, inspected ...func([]byte)) int {
 	if r.URL.Path != "/v1/audio/transcriptions" && !strings.HasSuffix(r.URL.Path, "/v1/audio/transcriptions") {
-		status := inspectRequest(r, policy, modelID, false)
+		status := inspectRequest(r, policy, modelID, false, inspected...)
 		if status == 0 && *modelID == "" {
 			return http.StatusBadRequest
 		}
@@ -43,8 +43,8 @@ func inspectLocalRequest(r *http.Request, policy modelPolicy, modelID *string) i
 		if err != nil {
 			return http.StatusBadRequest
 		}
-		if part.FormName() == "model" {
-			if found || part.FileName() != "" {
+		if strings.EqualFold(part.FormName(), "model") {
+			if part.FormName() != "model" || found || part.FileName() != "" {
 				return http.StatusBadRequest
 			}
 			value, err := io.ReadAll(io.LimitReader(part, 4097))

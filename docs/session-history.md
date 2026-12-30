@@ -14,6 +14,10 @@ with MAG stopped. Retention uses each session's last activity.
 `monitoring.retention_days` defaults to `0`, which retains history
 indefinitely.
 
+[Request and consumption metrics](prometheus.md#gateway-requests) work
+independently of session history and aggregate usage by stable owner across
+key rotations. Session history uses each request's key for per-chat diagnostics.
+
 ## Admin HTTP API
 
 Use the bearer token configured in `monitoring` on the private metrics listener.
