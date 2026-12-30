@@ -278,7 +278,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	old.waitStatus(t, probe, http.StatusOK)
 	balancer := &rolloutBalancer{transport: http.Transport{DisableKeepAlives: true}}
 	balancer.routeTo(old)
-	lb := httptest.NewServer(&httputil.ReverseProxy{Director: func(*http.Request) {}, Transport: balancer})
+	lb := httptest.NewServer(&httputil.ReverseProxy{Rewrite: func(*httputil.ProxyRequest) {}, Transport: balancer})
 	defer lb.Close()
 	client := testClient{http: httpClient, base: lb.URL, key: active.Secret}
 	stopTraffic := runTraffic(t, client)
