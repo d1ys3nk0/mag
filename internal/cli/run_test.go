@@ -566,8 +566,7 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	scrape := request(&http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", "http://unix/metrics", scrapeToken, "", 200)
-	for _, want := range []string{
+	wants := []string{
 		`mag_owner_requests_total{group="apps",identity="direct",model="",operation="entities",outcome="success",owner_id="` + old.OwnerID + `",service="entity",status="200",transport="http"} 2`,
 		`mag_key_tokens_total{group="apps",identity="direct",key_alias="App",key_id="` + replacement.ID + `",model="embed",operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",token_kind="input",transport="http"} 7`,
 		`operation="embeddings",outcome="success",owner_id="` + old.OwnerID + `",status="200",transport="http",unit="texts"} 2`,
@@ -576,9 +575,27 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 		`identity="service",key_alias="Legacy gateway",key_id="` + serviceKey.ID + `",model="",operation="entities",outcome="success",owner_id="` + serviceKey.OwnerID + `"`,
 		`identity="service",key_alias="Legacy gateway",key_id="` + serviceKey.ID + `",model="embed",operation="embeddings",outcome="success",owner_id="` + serviceKey.OwnerID + `"`,
 		`mag_service_jobs_scrape_success 1`,
-	} {
-		if !strings.Contains(scrape, want) {
-			t.Errorf("missing scrape sample %s", want)
+	}
+	// Response bytes may reach the client before the handler records its metrics.
+	scrapeClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		scrape := request(scrapeClient, "GET", "http://unix/metrics", scrapeToken, "", 200)
+		var missing []string
+		for _, want := range wants {
+			if !strings.Contains(scrape, want) {
+				missing = append(missing, want)
+			}
 		}
+		if len(missing) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			for _, want := range missing {
+				t.Errorf("missing scrape sample %s", want)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
