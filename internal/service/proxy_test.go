@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -417,5 +418,93 @@ func TestPyannoteCancellationRequiresJobOwner(t *testing.T) {
 	if cancellations.Load() != 1 || err != nil || len(events) != 1 ||
 		events[0].Outcome != "cancelled" || events[0].KeyID != "original" || len(events[0].Units) != 0 {
 		t.Fatalf("unexpected cancelled job: %+v, %v, %d upstream cancellations", events, err, cancellations.Load())
+	}
+}
+
+func TestReplicasClaimJobOnce(t *testing.T) {
+	for _, backend := range []string{"SQLite", "PostgreSQL"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "PostgreSQL" {
+				dsn = os.Getenv("MAG_TEST_DATABASE_URL")
+				if dsn == "" {
+					t.Skip("set MAG_TEST_DATABASE_URL to use a disposable PostgreSQL database")
+				}
+			}
+			t.Setenv("MAG_DATABASE_URL", dsn)
+			dir := t.TempDir()
+			var polls atomic.Int64
+			seen := make(chan struct{})
+			teardown := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(teardown) })
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.WriteHeader(http.StatusAccepted)
+					fmt.Fprint(w, `{"id":"job-1","status":"queued"}`)
+					return
+				}
+				if polls.Add(1) == 1 {
+					close(seen)
+				}
+				select {
+				case <-teardown:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprint(w, `{"id":"job-1","status":"completed","duration_seconds":3.5}`)
+			}))
+			defer upstream.Close()
+			defer unblock()
+			groups := map[string]config.Group{"test": {Services: map[string]config.Service{"audio": {
+				BaseURL: upstream.URL, Adapter: "pyannote", Unauthenticated: true,
+				Routes: []config.ServiceRoute{{Method: "POST", Path: "/v1/jobs"}, {Method: "GET", Path: "/v1/jobs/{id}"}},
+			}}}}
+			replicas := make([]*service.Proxy, 2)
+			for i := range replicas {
+				p, err := service.Open(dir, groups, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				replicas[i] = p
+			}
+			w := httptest.NewRecorder()
+			replicas[0].Serve(w, httptest.NewRequest(http.MethodPost, "/test/audio/v1/jobs", strings.NewReader("fixture")), "test", "audio", "/v1/jobs", service.Caller{OwnerID: dir, KeyID: dir})
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("submission: %d %s", w.Code, w.Body)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			var workers sync.WaitGroup
+			defer func() { unblock(); cancel(); workers.Wait() }()
+			for _, p := range replicas {
+				workers.Go(func() { p.Run(ctx) })
+			}
+			select {
+			case <-seen:
+			case <-ctx.Done():
+				t.Fatal("no replica polled the pending job")
+			}
+			// Give both reconcilers a chance to observe the due job while the first
+			// upstream poll is in flight.
+			time.Sleep(100 * time.Millisecond)
+			unblock()
+			for ctx.Err() == nil {
+				events, err := replicas[1].CompletedUsage(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, event := range events {
+					if event.OwnerID != dir {
+						continue
+					}
+					if event.Count != 1 || event.Units["audio_seconds"] != 3.5 || polls.Load() != 1 {
+						t.Fatalf("polls = %d, completion = %+v", polls.Load(), event)
+					}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatal("replicas did not share the terminal result")
+		})
 	}
 }

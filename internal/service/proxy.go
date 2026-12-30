@@ -13,8 +13,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +22,7 @@ import (
 
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/d1ys3nk0/mag/internal/secret"
+	"github.com/d1ys3nk0/mag/internal/state"
 )
 
 const metadataLimit = 16 << 20
@@ -58,15 +57,30 @@ type Proxy struct {
 	groups    map[string]map[string]backend
 	transport *http.Transport
 	db        *sql.DB
+	postgres  bool
+	ownsDB    bool
 	observe   func(Event)
 }
 
 func Open(dir string, groups map[string]config.Group, observe func(Event)) (*Proxy, error) {
+	db, err := state.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	p, err := FromStore(db, groups, observe)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	p.ownsDB = true
+	return p, nil
+}
+
+func FromStore(db *state.Store, groups map[string]config.Group, observe func(Event)) (*Proxy, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
 	p := &Proxy{groups: make(map[string]map[string]backend), transport: transport, observe: observe}
-	needsDB := false
 	for group, entry := range groups {
 		p.groups[group] = make(map[string]backend)
 		for name, cfg := range entry.Services {
@@ -99,23 +113,18 @@ func Open(dir string, groups map[string]config.Group, observe func(Event)) (*Pro
 				b.deadline = time.Duration(cfg.TimeoutSeconds) * time.Second
 			}
 			p.groups[group][name] = b
-			needsDB = needsDB || (cfg.Adapter != "" && cfg.Adapter != "gliner")
 		}
 	}
-	_, statErr := os.Stat(filepath.Join(dir, "native-jobs.sqlite"))
-	if needsDB || statErr == nil {
-		db, err := openJobs(dir)
-		if err != nil {
-			return nil, fmt.Errorf("open native job ledger: %w", err)
-		}
-		p.db = db
+	if err := initJobs(db); err != nil {
+		return nil, fmt.Errorf("open native job ledger: %w", err)
 	}
+	p.db, p.postgres = db.DB, db.Postgres
 	return p, nil
 }
 
 func (p *Proxy) Close() error {
 	p.transport.CloseIdleConnections()
-	if p.db != nil {
+	if p.ownsDB {
 		return p.db.Close()
 	}
 	return nil
@@ -399,7 +408,7 @@ func (b backend) readMetadata(resp *http.Response, root string) (metadata, error
 func (p *Proxy) clearSubmission(j job, id int64) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, err := p.db.ExecContext(ctx, `DELETE FROM submitting WHERE id=?`, id); err != nil {
+	if _, err := p.db.ExecContext(ctx, p.bind(`DELETE FROM mag_job_submissions WHERE id=?`), id); err != nil {
 		slog.Warn("native submission cleanup failed", "group", j.group, "service", j.service)
 		return false
 	}
@@ -409,7 +418,7 @@ func (p *Proxy) clearSubmission(j job, id int64) bool {
 func (p *Proxy) flagUnconfirmed(j job, id int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, err := p.db.ExecContext(ctx, `UPDATE submitting SET since=0 WHERE id=?`, id); err != nil {
+	if _, err := p.db.ExecContext(ctx, p.bind(`UPDATE mag_job_submissions SET since=0 WHERE id=?`), id); err != nil {
 		slog.Warn("native submission outcome unavailable", "group", j.group, "service", j.service)
 	}
 }
@@ -501,6 +510,13 @@ func (p *Proxy) reconcile(ctx context.Context) {
 }
 
 func (p *Proxy) reconcileJob(ctx context.Context, j job) {
+	acquired, err := p.claim(ctx, &j)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("native reconciliation claim failed", "group", j.group, "service", j.service)
+	}
+	if !acquired {
+		return
+	}
 	b, ok := p.groups[j.group][j.service]
 	if ok && b.origin == j.origin {
 		poll, cancel := context.WithTimeout(ctx, min(5*time.Second, b.deadline))
@@ -509,9 +525,9 @@ func (p *Proxy) reconcileJob(ctx context.Context, j job) {
 	} else {
 		ok = false
 	}
-	if _, err := p.db.ExecContext(ctx, `UPDATE jobs SET next_poll=?, gap=?
-		WHERE group_name=? AND service=? AND origin=? AND id=? AND state=''`,
-		time.Now().Add(5*time.Second).Unix(), !ok, j.group, j.service, j.origin, j.id); err != nil && ctx.Err() == nil {
+	if _, err := p.db.ExecContext(ctx, p.bind(`UPDATE mag_jobs SET next_poll=`+p.clock()+`+5, gap=?
+		WHERE group_name=? AND service=? AND origin=? AND id=? AND state='' AND next_poll=?`),
+		!ok, j.group, j.service, j.origin, j.id, j.lease); err != nil && ctx.Err() == nil {
 		slog.Warn("native reconciliation scheduling failed", "group", j.group, "service", j.service)
 	}
 }
