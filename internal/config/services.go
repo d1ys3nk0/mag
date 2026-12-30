@@ -31,7 +31,8 @@ func (s Service) Validate() error {
 		return err
 	}
 	base, _ := url.Parse(s.BaseURL)
-	if base.RawPath != "" || base.Path != "" && !ValidServicePath(strings.TrimSuffix(base.Path, "/")+"/base") {
+	basePath := strings.TrimSuffix(base.Path, "/")
+	if base.RawPath != "" || strings.HasSuffix(base.Path, "//") || basePath != "" && !ValidServicePath(basePath) {
 		return fmt.Errorf("base_url must use a canonical path")
 	}
 	if err := secret.Validate(s.APIKeyEnv, s.APIKeyFile); err != nil {
