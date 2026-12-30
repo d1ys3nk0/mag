@@ -1,0 +1,33 @@
+---
+
+x-mag: &mag
+  image: ghcr.io/d1ys3nk0/mag:latest
+  restart: unless-stopped
+  stop_grace_period: 16m
+  read_only: true
+  environment:
+    - MAG_DATABASE_URL=${MAG_DATABASE_URL:?Set the shared PostgreSQL URL}
+    - MAG_ENCRYPTION_KEY
+    - MAG_UPSTREAM_PRIMARY_KEY
+    - MAG_UPSTREAM_SECONDARY_KEY
+    - MAG_METRICS_TOKEN
+    - MAG_MONITORING_ADMIN_TOKEN
+  volumes:
+    - type: bind
+      source: ./config.yaml
+      target: /config.yaml
+      read_only: true
+      bind:
+        create_host_path: false
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  mag:
+    <<: *mag
+    ports:
+      - "127.0.0.1:8080:8080"
+  mag-replica:
+    <<: *mag
+    ports:
+      - "127.0.0.1:8081:8080"

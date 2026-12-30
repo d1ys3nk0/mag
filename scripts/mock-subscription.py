@@ -27,6 +27,7 @@ class Subscription(BaseHTTPRequestHandler):
         if self.path == "/oauth/token":
             grant = json.loads(body).get("refresh_token", "")
             with self.server.lock:
+                self.server.refresh_attempts += 1
                 for name in ("main", "second"):
                     count = self.server.rotations[name]
                     if grant == f"synthetic-{name}-{count}":
@@ -43,6 +44,11 @@ class Subscription(BaseHTTPRequestHandler):
         if account and self.path in ("/backend-api/codex/responses", "/backend-api/codex/responses/compact"):
             with self.server.lock:
                 self.server.inference += 1
+            if json.loads(body).get("input") == "wait-for-revocation":
+                self.server.held.set()
+                self.server.release.wait(timeout=15)
+                self.close_connection = True
+                return
             self.reply({"account": account})
         elif account:
             self.send_error(404)
@@ -69,7 +75,15 @@ class Subscription(BaseHTTPRequestHandler):
         if self.path == "/control/counts":
             with self.server.lock:
                 self.reply({"rotations": dict(self.server.rotations),
+                            "refresh_attempts": self.server.refresh_attempts,
                             "usage": self.server.usage, "inference": self.server.inference})
+            return
+        if self.path == "/control/held":
+            self.reply({"started": self.server.held.is_set()})
+            return
+        if self.path == "/control/release":
+            self.server.release.set()
+            self.reply({"released": True})
             return
         if self.path == "/control/expire":
             self.server.tokens = {"main": "expired", "second": "expired"}
@@ -98,6 +112,9 @@ with ThreadingHTTPServer(("", 443), Subscription) as server:
     server.lock = threading.Lock()
     server.usage = 0
     server.inference = 0
+    server.refresh_attempts = 0
+    server.held = threading.Event()
+    server.release = threading.Event()
     server.rotations = {"main": 0, "second": 0}
     server.tokens = {"main": "expired", "second": "expired"}
     server.socket = context.wrap_socket(server.socket, server_side=True)

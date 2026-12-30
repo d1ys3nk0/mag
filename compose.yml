@@ -4,9 +4,10 @@ services:
   mag:
     image: ghcr.io/d1ys3nk0/mag:latest
     restart: unless-stopped
-    stop_grace_period: 70s
+    stop_grace_period: 16m
     read_only: true
     environment:
+      - MAG_ENCRYPTION_KEY
       - MAG_UPSTREAM_PRIMARY_KEY
       - MAG_UPSTREAM_SECONDARY_KEY
       - MAG_METRICS_TOKEN

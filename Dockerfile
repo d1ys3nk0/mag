@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /mag /mag
-ENV MAG_HOME=/data MAG_CREDENTIAL_STORE=file MAG_CONFIG=/config.yaml
+ENV MAG_HOME=/data MAG_CONFIG=/config.yaml
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/mag"]
