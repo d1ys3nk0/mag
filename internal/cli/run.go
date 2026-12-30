@@ -28,7 +28,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/subscription"
 )
 
-func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config, diagnostics io.Writer) error {
+func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config, diagnostics io.Writer, startDrain func(time.Time)) error {
 	reg, err := m.Start(ctx, cfg)
 	if err != nil {
 		return err
@@ -139,7 +139,7 @@ func runServer(ctx context.Context, m *subscription.Manager, cfg *config.Config,
 	server := &http.Server{Handler: gate, ConnContext: keyConnContext, BaseContext: func(net.Listener) context.Context { return runCtx }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	fmt.Fprintf(diagnostics, "Listening at http://%s/<group>/v1 with scoped client keys\n", listener.Addr())
 	reg.StartMaintenance(runCtx, reporter.report)
-	return serveUntilStopped(ctx, server, listener, gate, cfg.Server.ShutdownTimeout, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
+	return serveUntilStopped(ctx, server, listener, gate, cfg.Server.ShutdownTimeout, startDrain, func() { stop(); reg.StopMaintenance() }, routes.StopCredentials)
 }
 
 type requestGroup struct{}

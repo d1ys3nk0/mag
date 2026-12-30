@@ -107,7 +107,7 @@ func TestShutdownDrainsUpgradedConnections(t *testing.T) {
 			}}
 			done := make(chan error, 1)
 			deadline := 2 * time.Second
-			go func() { done <- serveUntilStopped(ctx, server, listener, gate, deadline, func() {}, func() {}) }()
+			go func() { done <- serveUntilStopped(ctx, server, listener, gate, deadline, nil, func() {}, func() {}) }()
 			conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
 			if err != nil {
 				t.Fatal(err)
@@ -185,6 +185,20 @@ func TestReadinessReportsDatabaseFailure(t *testing.T) {
 	}
 }
 
+func TestDrainDeadlineBoundsBlockedCleanup(t *testing.T) {
+	release, cleaned := make(chan struct{}), make(chan struct{})
+	defer func() { close(release); <-cleaned }()
+	err := runWithinDrainDeadline(func(startDrain func(time.Time)) error {
+		defer close(cleaned)
+		startDrain(time.Now().Add(20 * time.Millisecond))
+		<-release
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown returned %v while cleanup was blocked", err)
+	}
+}
+
 type failedListener struct{}
 
 func (failedListener) Accept() (net.Conn, error) { return nil, errors.New("synthetic accept failure") }
@@ -195,7 +209,7 @@ func TestServeErrorCancelsServerWork(t *testing.T) {
 	defer cancel()
 	stopped := make(chan struct{})
 	gate := &requestGate{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
-	err := serveUntilStopped(ctx, &http.Server{Handler: gate}, failedListener{}, gate, time.Minute, func() { close(stopped) }, func() {})
+	err := serveUntilStopped(ctx, &http.Server{Handler: gate}, failedListener{}, gate, time.Minute, nil, func() { close(stopped) }, func() {})
 	if err == nil || !strings.Contains(err.Error(), "synthetic accept failure") {
 		t.Fatalf("serve: %v", err)
 	}
@@ -478,7 +492,7 @@ func TestGatewayEnforcesAppGrantsAndAttributesUsage(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	address := make(listeningAddress, 1)
 	done := make(chan error, 1)
-	go func() { done <- runServer(ctx, m, cfg, address) }()
+	go func() { done <- runServer(ctx, m, cfg, address, nil) }()
 	var base string
 	select {
 	case base = <-address:

@@ -91,7 +91,7 @@ func TestMonitoringRunPersistsSessionAndSeparatesCredentials(t *testing.T) {
 		address := make(listeningAddress, 1)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
-		go func() { done <- runServer(ctx, manager, cfg, address) }()
+		go func() { done <- runServer(ctx, manager, cfg, address, nil) }()
 		select {
 		case base := <-address:
 			return base, func() {

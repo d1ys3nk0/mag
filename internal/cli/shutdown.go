@@ -11,7 +11,30 @@ import (
 	"github.com/d1ys3nk0/mag/internal/config"
 )
 
-func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, timeout time.Duration, stop, stopCredentials func()) error {
+// runWithinDrainDeadline includes resource cleanup in the process shutdown
+// budget. On timeout, the command can exit even if a cleanup call is blocked.
+func runWithinDrainDeadline(run func(func(time.Time)) error) error {
+	draining := make(chan time.Time, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(func(deadline time.Time) { draining <- deadline })
+	}()
+	select {
+	case err := <-done:
+		return err
+	case deadline := <-draining:
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return err
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
+	}
+}
+
+func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener, gate *requestGate, timeout time.Duration, startDrain func(time.Time), stop, stopCredentials func()) error {
 	defer stopCredentials()
 	defer stop()
 	stopped := make(chan error, 1)
@@ -27,8 +50,12 @@ func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Li
 	if timeout == 0 {
 		timeout = config.DefaultShutdownTimeout
 	}
-	shutdown, cancel := context.WithTimeout(context.Background(), timeout)
+	deadline := time.Now().Add(timeout)
+	shutdown, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	if startDrain != nil {
+		startDrain(deadline)
+	}
 	if err := gate.drain(shutdown); err != nil {
 		gate.forceClose()
 		_ = server.Close()

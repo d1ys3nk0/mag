@@ -122,10 +122,13 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer m.Close()
 	if cmd == "run" {
-		return runServer(ctx, m, cfg, diagnostics)
+		return runWithinDrainDeadline(func(startDrain func(time.Time)) error {
+			defer m.Close()
+			return runServer(ctx, m, cfg, diagnostics, startDrain)
+		})
 	}
+	defer m.Close()
 	if cmd == "auth" {
 		sub, ok := cfg.Subscriptions[name]
 		if !ok {
