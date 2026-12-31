@@ -200,7 +200,7 @@ func TestAuthenticatedOwnersIsolateBindingsAndServiceResumesLegacy(t *testing.T)
 	check("default", serviceSecret, true, 401, "")
 	check("adapter", firstSecret, true, 401, "")
 	check("other", firstSecret, true, 200, "b")
-	_, replacement, err := keys.Replace(first.ID)
+	_, replacement, err := keys.Replace(first.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestSingleSubscriptionWebSocketBindsFrameIdentityToOwner(t *testing.T) {
 	defer before.Close()
 	send(before, firstSecret, identified, true)
 	before.Close()
-	_, replacement, err := keys.Replace(first.ID)
+	_, replacement, err := keys.Replace(first.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestWebSocketModelGrantAppliesToEveryTurn(t *testing.T) {
 			if _, err := keys.CreateUser("alice", p); err != nil {
 				t.Fatal(err)
 			}
-			_, token, err := keys.IssueUser("alice", "App", clientkey.Permissions{}, false, "")
+			_, token, err := keys.IssueUser("alice", "App", clientkey.Permissions{}, false, "", "")
 			if err != nil {
 				t.Fatal(err)
 			}

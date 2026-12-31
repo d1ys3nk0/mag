@@ -122,7 +122,7 @@ func TestReplacementPreservesAuthenticatedOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement, replacementSecret, err := keys.Replace(original.ID)
+	replacement, replacementSecret, err := keys.Replace(original.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}

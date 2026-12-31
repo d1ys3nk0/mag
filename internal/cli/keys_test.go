@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/d1ys3nk0/mag/internal/cli"
@@ -37,6 +39,30 @@ func TestKeysOfflineLifecycle(t *testing.T) {
 	}
 	service := create("Service client", "--user", "service", "--service", "--legacy-group", "default", "--groups-only", "default")
 	personal := create("Operator", "--user", "alice", "--models-deny", "premium")
+	base62 := regexp.MustCompile(`^[A-Za-z0-9]{43}$`)
+	if !base62.MatchString(personal.Secret) {
+		t.Fatal("default secret must contain 43 ASCII letters and digits")
+	}
+	empty := create("Empty prefix", "--user", "alice", "--prefix", "")
+	if !base62.MatchString(empty.Secret) {
+		t.Fatal("an empty prefix must produce the default format")
+	}
+	for _, prefix := range []string{"team-", "team_", "tëam", "team ", " team", "team."} {
+		if _, err := run("keys", "create", "--name", "Invalid prefix", "--user", "alice", "--prefix", prefix); err == nil || !strings.Contains(err.Error(), "ASCII") {
+			t.Fatal("create must reject invalid prefix characters with an explanation")
+		}
+	}
+	prefixed := create("Team key", "--user", "alice", "--prefix", "TeAm9")
+	suffix, matched := strings.CutPrefix(prefixed.Secret, "TeAm9")
+	if !matched || !base62.MatchString(suffix) {
+		t.Fatal("create did not prepend the exact prefix to a 43-character secret")
+	}
+	if key, err := registry.Authenticate(prefixed.Secret, "personal"); err != nil || key.ID != prefixed.ID {
+		t.Fatal("prefixed credential did not authenticate")
+	}
+	if key, err := registry.Authenticate(suffix, "personal"); err != nil || key.ID != "" {
+		t.Fatal("credential authenticated without its prefix")
+	}
 	listed, err := run("keys", "list", "--user", "alice")
 	if err != nil || !bytes.Contains(listed, []byte(personal.ID)) || bytes.Contains(listed, []byte(service.ID)) ||
 		bytes.Contains(listed, []byte(service.Secret)) || bytes.Contains(listed, []byte(personal.Secret)) {
@@ -56,11 +82,32 @@ func TestKeysOfflineLifecycle(t *testing.T) {
 	if err != nil || authenticated.ID != personal.ID || !p.Models.Allows("premium") || p.Services.Allows("video") {
 		t.Fatalf("permissions did not clear or inherit as requested: %v", err)
 	}
-	out, err := run("keys", "rotate", personal.ID)
+	if _, err := run("keys", "rotate", personal.ID, "--prefix", "bad-prefix"); err == nil || !strings.Contains(err.Error(), "ASCII") {
+		t.Fatal("rotate must reject invalid prefix characters with an explanation")
+	}
+	out, err := run("keys", "rotate", personal.ID, "--prefix", "TeAm9")
 	var replacement issued
 	if err != nil || json.Unmarshal(out, &replacement) != nil || replacement.ID == personal.ID ||
 		replacement.UserID() != personal.UserID() || replacement.BudgetID() != personal.BudgetID() || replacement.Secret == "" {
 		t.Fatalf("rotation failed to preserve identity and budget: %v", err)
+	}
+	suffix, matched = strings.CutPrefix(replacement.Secret, "TeAm9")
+	if !matched || !base62.MatchString(suffix) {
+		t.Fatal("rotation did not use the requested prefix")
+	}
+	for _, issued := range []issued{personal, replacement} {
+		if key, err := registry.Authenticate(issued.Secret, "personal"); err != nil || key.ID != issued.ID {
+			t.Fatal("both credentials must work during rotation")
+		}
+	}
+	if _, err := run("keys", "revoke", personal.ID); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := registry.Authenticate(personal.Secret, "personal"); err != nil || key.ID != "" {
+		t.Fatal("revoked credential still authenticates")
+	}
+	if key, err := registry.Authenticate(replacement.Secret, "personal"); err != nil || key.ID != replacement.ID {
+		t.Fatal("revoking the original disabled its replacement")
 	}
 	if _, err := run("keys", "revoke", service.ID); err != nil {
 		t.Fatal(err)

@@ -31,11 +31,11 @@ const usage = `Usage:
   mag users info NAME [--period PERIOD] [--json]
   mag users update NAME [--name NAME] [PERMISSION FLAGS]
   mag users delete NAME
-  mag keys create --name NAME --user USER [--service [--legacy-group GROUP]] [PERMISSION FLAGS]
+  mag keys create --name NAME --user USER [--prefix PREFIX] [--service [--legacy-group GROUP]] [PERMISSION FLAGS]
   mag keys list [--user USER]
   mag keys info ID [--period PERIOD] [--json]
   mag keys update ID [--name NAME] [PERMISSION FLAGS]
-  mag keys rotate ID
+  mag keys rotate ID [--prefix PREFIX]
   mag keys revoke ID
   mag limits set (--user USER | --key ID) [--model MODEL | --service SERVICE] --unit UNIT [--period PERIOD] --limit VALUE
   mag limits list [--user USER | --key ID] [--json]

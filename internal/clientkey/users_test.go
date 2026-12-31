@@ -20,7 +20,7 @@ func TestUserLifecycle(t *testing.T) {
 	if _, err := registry.CreateUser("alice", clientkey.Permissions{}); err == nil {
 		t.Fatal("duplicate username was accepted")
 	}
-	key, token, err := registry.IssueUser("alice", "personal", clientkey.Permissions{}, false, "")
+	key, token, err := registry.IssueUser("alice", "personal", clientkey.Permissions{}, false, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestUserLifecycle(t *testing.T) {
 		effective.Services.Allows("video") || !effective.Services.Allows("mineru") {
 		t.Fatal("inherited restrictions were not applied")
 	}
-	rotated, rotatedToken, err := registry.Replace(key.ID)
+	rotated, rotatedToken, err := registry.Replace(key.ID, "")
 	if err != nil || rotated.BudgetID() != key.BudgetID() {
 		t.Fatalf("rotation lost shared budget: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestMigrationPreservesGrantsAndIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	additional, token, err := registry.IssueUser(ownerlessUser.Name, "Additional", clientkey.Permissions{}, false, "")
+	additional, token, err := registry.IssueUser(ownerlessUser.Name, "Additional", clientkey.Permissions{}, false, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -243,7 +243,7 @@ func expectExit(t *testing.T, replica *replica) {
 	}
 }
 
-func expectRevoked(t *testing.T, client testClient, key string) {
+func expectUnauthorized(t *testing.T, client testClient, key string) {
 	t.Helper()
 	client.key = key
 	response, err := client.response(t.Context(), "revoked", `{"model":"gpt-5","input":"denied"}`)
@@ -252,7 +252,7 @@ func expectRevoked(t *testing.T, client testClient, key string) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("revoked credential returned %d", response.StatusCode)
+		t.Fatalf("credential that should be denied returned %d", response.StatusCode)
 	}
 }
 
@@ -316,16 +316,18 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	for _, name := range []string{"main", "second"} {
 		old.importCredential(t, name, upstream.token)
 	}
-	issueKey := func(target *replica, name string) struct{ ID, Secret string } {
-		target.command(t, "users", "create", "--name", name)
-		data := target.command(t, "keys", "create", "--name", name, "--user", name, "--groups-only", "default")
+	issueKey := func(target *replica, user, name string) struct{ ID, Secret string } {
+		data := target.command(t, "keys", "create", "--name", name, "--user", user, "--groups-only", "default")
 		var key struct{ ID, Secret string }
 		if err := json.Unmarshal(data, &key); err != nil || key.ID == "" || key.Secret == "" {
 			t.Fatal("unexpected key creation result")
 		}
 		return key
 	}
-	active, revoked := issueKey(old, "persistent"), issueKey(old, "revocation")
+	old.command(t, "users", "create", "--name", "persistent")
+	old.command(t, "users", "create", "--name", "revocation")
+	active := issueKey(old, "persistent", "persistent")
+	revoked := issueKey(old, "revocation", "revocation")
 	transport := &http.Transport{DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	httpClient := &http.Client{Transport: transport, Timeout: 20 * time.Second}
@@ -423,7 +425,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	old.waitStatus(t, probe, http.StatusServiceUnavailable)
 	waitTraffic(t, next)
 	next.command(t, "keys", "revoke", revoked.ID)
-	expectRevoked(t, client, revoked.Secret)
+	expectUnauthorized(t, client, revoked.Secret)
 	upstream.releaseHeld()
 	if err := <-ordinary; err != nil {
 		t.Fatalf("held ordinary HTTP failed during drain: %v", err)
@@ -436,7 +438,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	}
 	expectExit(t, old)
 
-	candidateKey := issueKey(next, "candidate-written")
+	candidateKey := issueKey(next, "persistent", "candidate-written")
 	candidateClient := client
 	candidateClient.key = candidateKey.Secret
 	candidateClient.base = "http://" + next.addr
@@ -470,8 +472,16 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	waitTraffic(t, rollback)
 	expectHistory(t, httpClient, rollback, candidateKey.ID, writtenCount)
 	candidateClient.base = "http://" + rollback.addr
+	// These versions share the registry schema. The old gateway still
+	// expects a legacy token, so use the original key for the same owner.
+	rollbackClient := candidateClient
+	if strings.HasPrefix(active.Secret, "mag_") && !strings.HasPrefix(candidateKey.Secret, "mag_") {
+		t.Log("rollback to legacy token authentication: checking denial of candidate key and continued access with original key")
+		expectUnauthorized(t, rollbackClient, candidateKey.Secret)
+		rollbackClient.key = active.Secret
+	}
 	for _, account := range []string{"second", "main"} {
-		actual, err := candidateClient.identity(t.Context(), written[account])
+		actual, err := rollbackClient.identity(t.Context(), written[account])
 		if err != nil || actual.Account != account {
 			t.Fatalf("candidate-written affinity for %s lost after rollback: %+v, %v", account, actual, err)
 		}
@@ -479,7 +489,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 			t.Fatal("rollback did not read the OAuth credential written by the candidate")
 		}
 	}
-	expectRevoked(t, client, revoked.Secret)
+	expectUnauthorized(t, client, revoked.Secret)
 	for _, replica := range []*replica{old, next, rollback} {
 		if _, err := os.Stat(replica.root); !os.IsNotExist(err) {
 			t.Fatalf("PostgreSQL replica used its local state directory: %v", err)

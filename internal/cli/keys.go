@@ -27,13 +27,14 @@ func keys(ctx context.Context, args []string, out io.Writer) error {
 		user := flags.String("user", "", "")
 		service := flags.Bool("service", false, "")
 		legacyGroup := flags.String("legacy-group", "", "")
+		prefix := flags.String("prefix", "", "")
 		patch := registerPermissionFlags(flags)
 		if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *name == "" || *user == "" {
 			return errors.New("keys create requires --name NAME, --user USER and valid permission filters")
 		}
 		var permissions clientkey.Permissions
 		patch.apply(&permissions)
-		key, secret, err := registry.IssueUser(*user, *name, permissions, *service, *legacyGroup)
+		key, secret, err := registry.IssueUser(*user, *name, permissions, *service, *legacyGroup, *prefix)
 		return writeIssuedKey(out, key, secret, err)
 	case "list":
 		flags := identityFlags("keys list")
@@ -73,14 +74,21 @@ func keys(ctx context.Context, args []string, out io.Writer) error {
 			return invalid
 		}
 		return registry.UpdateKey(args[0], *name, patch.apply)
-	case "revoke", "rotate":
+	case "revoke":
 		if len(args) != 1 || args[0] == "" {
 			return invalid
 		}
-		if command == "revoke" {
-			return registry.RevokeManaged(args[0])
+		return registry.RevokeManaged(args[0])
+	case "rotate":
+		if len(args) == 0 || args[0] == "" {
+			return invalid
 		}
-		key, secret, err := registry.Replace(args[0])
+		flags := identityFlags("keys rotate")
+		prefix := flags.String("prefix", "", "")
+		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+			return invalid
+		}
+		key, secret, err := registry.Replace(args[0], *prefix)
 		return writeIssuedKey(out, key, secret, err)
 	default:
 		return invalid

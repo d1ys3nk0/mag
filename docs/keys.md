@@ -11,10 +11,15 @@ mag keys list --user alice
 mag keys info KEY_ID --period lifetime --json
 mag users update alice --name alice-dev
 mag keys rotate KEY_ID
+mag keys rotate KEY_ID --prefix TeAm
 mag keys revoke KEY_ID
 ```
 
 Key creation and rotation print a secret once. Capture it directly in protected storage. Rotation retains the permissions and expiration and shares the original credential's budget. Check access with the replacement, then revoke the old key. If output fails after saving a key, list and revoke it before retrying.
+
+New keys have a 43-character Base62 secret. Use `--prefix TeAm` with `keys create` or `keys rotate` to prepend `TeAm` directly to those 43 characters. Prefixes accept only ASCII letters and digits and preserve case. Omitting the flag or passing `--prefix ""` produces the unprefixed format. Rotation uses the prefix supplied to that command.
+
+Copy the entire JSON `secret` value into the client. It contains only letters and digits. MAG stores its hash and displays the secret only when issuing it. The separate JSON `id` identifies the grant for `keys info`, `keys rotate` and `keys revoke`. Existing MAG keys keep working.
 
 Both users and keys accept `--groups-only`, `--groups-deny`, `--models-only`, `--models-deny`, `--services-only` and `--services-deny`. Values are comma-separated exact identifiers. Choose at most one filter per dimension. Omitted filters add no restriction. The effective permissions are the intersection of gateway, user and key policies, evaluated dynamically. For updates, omitted flags preserve the existing filter; an explicit empty value clears that dimension, for example `mag users update alice --groups-only ''`. Gateway model rules can also contain patterns as described in the README.
 

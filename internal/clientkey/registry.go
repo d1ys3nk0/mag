@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"os"
 	"slices"
 	"strings"
@@ -149,7 +150,7 @@ func (r Registry) CreateService(name string, groups []string, legacyGroup string
 
 // CreateScoped creates a separate user and first credential for internal callers.
 func (r Registry) CreateScoped(name string, grant Grant, service bool, legacyGroup string) (Key, string, error) {
-	return r.issue(func(data *registryData) (record, error) {
+	return r.issue("", func(data *registryData) (record, error) {
 		user := User{ID: rand.Text(), CreatedAt: nowUTC()}
 		user.Name = data.uniqueName(strings.TrimSpace(name))
 		data.Users = append(data.Users, user)
@@ -158,7 +159,7 @@ func (r Registry) CreateScoped(name string, grant Grant, service bool, legacyGro
 }
 
 func (r Registry) IssueOwned(owner, name string, grant Grant) (Key, string, error) {
-	return r.issue(func(data *registryData) (record, error) {
+	return r.issue("", func(data *registryData) (record, error) {
 		user, err := data.userByID(owner)
 		if err != nil {
 			return record{}, err
@@ -167,8 +168,8 @@ func (r Registry) IssueOwned(owner, name string, grant Grant) (Key, string, erro
 	})
 }
 
-func (r Registry) IssueUser(username, name string, p Permissions, service bool, legacyGroup string) (Key, string, error) {
-	return r.issue(func(data *registryData) (record, error) {
+func (r Registry) IssueUser(username, name string, p Permissions, service bool, legacyGroup, prefix string) (Key, string, error) {
+	return r.issue(prefix, func(data *registryData) (record, error) {
 		user, err := data.userByName(username)
 		if err != nil {
 			return record{}, err
@@ -192,8 +193,8 @@ func issueFor(data *registryData, user User, name string, p Permissions, service
 }
 
 // Replace issues a second credential for the same owner, scopes and budget.
-func (r Registry) Replace(id string) (Key, string, error) {
-	return r.issue(func(data *registryData) (record, error) {
+func (r Registry) Replace(id, prefix string) (Key, string, error) {
+	return r.issue(prefix, func(data *registryData) (record, error) {
 		old, err := data.key(id)
 		if err != nil || old.Status(time.Now()) != "active" {
 			return record{}, errors.New("no active key with that ID")
@@ -205,7 +206,12 @@ func (r Registry) Replace(id string) (Key, string, error) {
 	})
 }
 
-func (r Registry) issue(claim func(*registryData) (record, error)) (Key, string, error) {
+func (r Registry) issue(prefix string, claim func(*registryData) (record, error)) (Key, string, error) {
+	for _, c := range prefix {
+		if !('0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z') {
+			return Key{}, "", errors.New("key prefix may contain only ASCII letters and digits")
+		}
+	}
 	var issued record
 	var secret string
 	err := r.update(func(data *registryData) error {
@@ -226,7 +232,9 @@ func (r Registry) issue(claim func(*registryData) (record, error)) (Key, string,
 		}
 		var entropy [32]byte
 		rand.Read(entropy[:])
-		secret = "mag_" + issued.ID + "." + hex.EncodeToString(entropy[:])
+		// big.Int uses 0–9, a–z, A–Z for base 62. Keep leading zero digits.
+		digits := new(big.Int).SetBytes(entropy[:]).Text(62)
+		secret = prefix + strings.Repeat("0", 43-len(digits)) + digits
 		hash := sha256.Sum256([]byte(secret))
 		issued.Hash = hex.EncodeToString(hash[:])
 		data.Keys = append(data.Keys, issued)
@@ -354,12 +362,11 @@ func (r Registry) AuthenticateCredential(secret string) (Key, error) {
 	if err != nil {
 		return Key{}, err
 	}
-	prefix, _, _ := strings.Cut(secret, ".")
 	hash := sha256.Sum256([]byte(secret))
 	encoded := []byte(hex.EncodeToString(hash[:]))
 	now := time.Now()
 	for _, rec := range data.Keys {
-		if rec.Status(now) == "active" && (rec.LiteLLMInstance != "" || prefix == "mag_"+rec.ID) &&
+		if rec.Status(now) == "active" &&
 			subtle.ConstantTimeCompare([]byte(rec.Hash), encoded) == 1 {
 			return data.effectiveKey(rec), nil
 		}
