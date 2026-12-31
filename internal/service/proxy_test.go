@@ -277,7 +277,17 @@ func TestGLiNERRecordsSuccessfulText(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	r := httptest.NewRequest("POST", "/apps/gliner/v1/entities", strings.NewReader(`{"text":"example","labels":["name"]}`))
+	// Flush the declared body to the upstream while the writer is still open.
+	// The transport can receive the response before its extra read reaches EOF.
+	document := `{"text":"example","labels":["name"]}` + strings.Repeat(" ", 8<<10)
+	body, writer := io.Pipe()
+	defer writer.Close()
+	defer body.Close()
+	go func() { _, _ = io.WriteString(writer, document) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	r := httptest.NewRequestWithContext(ctx, "POST", "/apps/gliner/v1/entities", body)
+	r.ContentLength = int64(len(document))
 	w := httptest.NewRecorder()
 	p.Serve(w, r, "apps", "gliner", "/v1/entities", service.Caller{OwnerID: "owner", KeyID: "key"})
 	if w.Code != 200 || event.Operation != "entities" || event.Units["texts"] != 1 || event.InputBytes <= 0 || event.OutputBytes <= 0 {

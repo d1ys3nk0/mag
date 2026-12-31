@@ -384,7 +384,7 @@ func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, group, name, suffi
 		resp.Header.Del("ETag")
 	}
 	if text != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		e.Units, e.Unknown = glinerConsumption(text)
+		e.Units, e.Unknown = glinerConsumption(text, req.ContentLength)
 	}
 	copyHeaders(w.Header(), resp.Header, "Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Accept-Ranges",
 		"Content-Disposition", "Retry-After", "ETag", "Last-Modified")
@@ -526,11 +526,16 @@ func (r *captureReader) Read(out []byte) (int, error) {
 	return n, err
 }
 
-func glinerConsumption(r *captureReader) (map[string]float64, []string) {
+func glinerConsumption(r *captureReader, contentLength int64) (map[string]float64, []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var body struct{ Text *string }
-	if r.remaining >= 0 && r.complete && json.Unmarshal(r.content.Bytes(), &body) == nil && body.Text != nil {
+	complete := r.complete
+	if contentLength > 0 {
+		// The response can arrive after the declared bytes are sent but before the transport reads EOF.
+		complete = int64(r.content.Len()) == contentLength
+	}
+	if r.remaining >= 0 && complete && json.Unmarshal(r.content.Bytes(), &body) == nil && body.Text != nil {
 		return map[string]float64{"texts": 1}, nil
 	}
 	return nil, []string{"texts"}
