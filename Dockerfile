@@ -12,10 +12,10 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
     -ldflags="-s -w -X github.com/d1ys3nk0/mag/internal/buildinfo.Version=$VERSION -X github.com/d1ys3nk0/mag/internal/buildinfo.Commit=$COMMIT" \
     -o /mag ./cmd/mag
 
-FROM scratch
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+FROM alpine:3.23
+RUN apk add --no-cache bash ca-certificates
 COPY --from=build /mag /mag
-ENV MAG_HOME=/data MAG_CONFIG=/config.yaml
+ENV MAG_HOME=/data
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/mag"]

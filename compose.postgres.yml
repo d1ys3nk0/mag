@@ -7,6 +7,8 @@ x-mag: &mag
   read_only: true
   environment:
     - MAG_DATABASE_URL=${MAG_DATABASE_URL:?Set the shared PostgreSQL URL}
+    - MAG_CONFIG_PATH
+    - MAG_CONFIG_BSF
     - MAG_ENCRYPTION_KEY
     - MAG_UPSTREAM_PRIMARY_KEY
     - MAG_UPSTREAM_SECONDARY_KEY
@@ -15,7 +17,7 @@ x-mag: &mag
   volumes:
     - type: bind
       source: ./config.yaml
-      target: /config.yaml
+      target: /config.yml
       read_only: true
       bind:
         create_host_path: false

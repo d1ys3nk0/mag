@@ -8,9 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/d1ys3nk0/mag/internal/buildinfo"
@@ -21,11 +21,11 @@ import (
 )
 
 const usage = `Usage:
-  mag [--config PATH] run
-  mag [--config PATH] validate
-  mag [--config PATH] auth NAME (--web | --device | --file PATH | --env VARIABLE)
-  mag [--config PATH] logout NAME
-  mag [--config PATH] status [NAME] [--json]
+  mag run
+  mag validate
+  mag auth NAME (--web | --device | --file PATH | --env VARIABLE)
+  mag logout NAME
+  mag status [NAME] [--json]
   mag users create --name NAME [PERMISSION FLAGS]
   mag users list
   mag users info NAME [--period PERIOD] [--json]
@@ -43,6 +43,9 @@ const usage = `Usage:
   mag limits release JOB_ID
   mag version
 
+Configuration uses MAG_CONFIG_PATH or MAG_CONFIG_BSF (Base64 YAML).
+The default configuration file is /config.yml.
+
 Permission flags: --groups-only, --groups-deny, --models-only, --models-deny,
   --services-only, --services-deny. Use comma-separated identifiers and at
   most one flag per dimension. Use an empty value to clear a filter.
@@ -53,22 +56,8 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	configPath := os.Getenv("MAG_CONFIG")
-	if configPath == "" {
-		configPath = "./config.yaml"
-	}
-	if args[0] == "--config" {
-		if len(args) < 2 {
-			return errors.New("--config requires a path")
-		}
-		configPath = args[1]
-		args = args[2:]
-	} else if len(args) > 0 && len(args[0]) > 9 && args[0][:9] == "--config=" {
-		configPath = args[0][9:]
-		args = args[1:]
-	}
-	if len(args) == 0 {
-		return errors.New("missing command, see mag --help")
+	if args[0] == "--config" || strings.HasPrefix(args[0], "--config=") {
+		return errors.New("--config was removed; set MAG_CONFIG_PATH or MAG_CONFIG_BSF")
 	}
 	cmd, args := args[0], args[1:]
 	if cmd == "version" || cmd == "--version" {
@@ -90,11 +79,11 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	}
 	switch cmd {
 	case "keys":
-		return keys(ctx, configPath, args, out)
+		return keys(ctx, args, out)
 	case "users":
-		return users(ctx, configPath, args, out)
+		return users(ctx, args, out)
 	case "limits":
-		return limits(ctx, configPath, args, out)
+		return limits(ctx, args, out)
 	}
 	var name string
 	if (cmd == "auth" || cmd == "logout" || cmd == "status") && len(args) > 0 && args[0] != "--json" {
@@ -130,7 +119,7 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		defer m.Close()
 		return m.Delete(name)
 	}
-	cfg, err := config.Load(configPath)
+	cfg, err := config.LoadEnvironment(false)
 	if err != nil {
 		return err
 	}

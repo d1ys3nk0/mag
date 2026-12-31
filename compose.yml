@@ -7,6 +7,8 @@ services:
     stop_grace_period: 16m
     read_only: true
     environment:
+      - MAG_CONFIG_PATH
+      - MAG_CONFIG_BSF
       - MAG_ENCRYPTION_KEY
       - MAG_UPSTREAM_PRIMARY_KEY
       - MAG_UPSTREAM_SECONDARY_KEY
@@ -17,7 +19,7 @@ services:
     volumes:
       - type: bind
         source: ./config.yaml
-        target: /config.yaml
+        target: /config.yml
         read_only: true
         bind:
           create_host_path: false

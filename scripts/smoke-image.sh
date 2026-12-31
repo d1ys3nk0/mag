@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-unset MAG_DATABASE_URL MAG_ENCRYPTION_KEY MAG_UPSTREAM_PRIMARY_KEY MAG_UPSTREAM_SECONDARY_KEY MAG_METRICS_TOKEN MAG_MONITORING_ADMIN_TOKEN
+unset MAG_CONFIG_PATH MAG_CONFIG_BSF MAG_DATABASE_URL MAG_ENCRYPTION_KEY MAG_UPSTREAM_PRIMARY_KEY MAG_UPSTREAM_SECONDARY_KEY MAG_METRICS_TOKEN MAG_MONITORING_ADMIN_TOKEN
 case "$backend" in
     sqlite)
         cp compose.yml "$tmp/"
@@ -56,6 +56,10 @@ groups:
     models: {only: [gpt-5]}
   shared: {subscriptions: [main, second], strategy: round-robin}
 YAML
+MAG_CONFIG_BSF=$(base64 < "$tmp/config.yaml" | tr -d '\n')
+export MAG_CONFIG_BSF
+docker run --rm --pull never --network none --read-only -e MAG_CONFIG_BSF "$image" validate
+unset MAG_CONFIG_BSF
 cat > "$tmp/test.yml" <<YAML
 ---
 
@@ -124,7 +128,7 @@ compose up -d upstream
 if [ "$backend" = postgres ]; then
     compose up -d --wait database
 fi
-compose run --rm -T mag validate
+compose run --rm -T -e MAG_CONFIG_BSF= mag validate
 if compose run --rm -T mag >"$tmp/error" 2>&1; then echo 'missing credentials accepted' >&2; exit 1; fi
 grep -q 'credentials' "$tmp/error"
 compose run --rm -T -v "$tmp/main.json:/auth.json:ro" mag auth main --file /auth.json
@@ -187,6 +191,7 @@ if [ "$backend" = postgres ]; then
 else
     start mag
 fi
+docker exec "$(compose ps -q mag)" bash -c 'test -n "$BASH_VERSION"'
 # Startup tokens have 150 seconds remaining. Renewal must happen
 # without inference or additional usage requests, including shared groups.
 compose exec -T upstream python - <<'PY_IDLE'

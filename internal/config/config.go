@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,7 +70,37 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parse(data)
+}
 
+// LoadEnvironment reads configuration from the selected environment source.
+// When allowMissingDefault is true, an absent implicit default returns nil.
+func LoadEnvironment(allowMissingDefault bool) (*Config, error) {
+	path, pathSet := os.LookupEnv("MAG_CONFIG_PATH")
+	if encoded := os.Getenv("MAG_CONFIG_BSF"); encoded != "" {
+		if pathSet {
+			return nil, errors.New("set only one of MAG_CONFIG_PATH and MAG_CONFIG_BSF")
+		}
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("MAG_CONFIG_BSF must contain standard Base64: %w", err)
+		}
+		return parse(data)
+	}
+	if pathSet && path == "" {
+		return nil, errors.New("MAG_CONFIG_PATH must contain a file path")
+	}
+	if !pathSet {
+		path = "/config.yml"
+	}
+	cfg, err := Load(path)
+	if allowMissingDefault && !pathSet && errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return cfg, err
+}
+
+func parse(data []byte) (*Config, error) {
 	c := &Config{Usage: DefaultUsageConfig(), Server: Server{Host: "127.0.0.1", Port: 8080, ShutdownTimeout: DefaultShutdownTimeout}}
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {

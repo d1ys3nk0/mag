@@ -303,6 +303,7 @@ groups:
 	if err := os.WriteFile(r.config, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+	r.env = append(r.env, "MAG_CONFIG_PATH="+r.config, "MAG_CONFIG_BSF=")
 	return r
 }
 
@@ -310,7 +311,7 @@ func (r *replica) command(t *testing.T, args ...string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, r.binary, append([]string{"--config", r.config}, args...)...)
+	cmd := exec.CommandContext(ctx, r.binary, args...)
 	cmd.Env = r.env
 	out, err := cmd.Output()
 	if err != nil {
@@ -342,7 +343,7 @@ func (r *replica) start(t *testing.T) {
 	}
 	r.log = log
 	t.Cleanup(func() { _ = log.Close() })
-	cmd := exec.CommandContext(t.Context(), r.binary, "--config", r.config, "run")
+	cmd := exec.CommandContext(t.Context(), r.binary, "run")
 	cmd.Env, cmd.Stdout, cmd.Stderr = r.env, log, log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

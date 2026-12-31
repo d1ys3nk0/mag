@@ -118,7 +118,8 @@ func identityCLI(t *testing.T) (func(...string) ([]byte, error), clientkey.Regis
 	if err := os.WriteFile(path, config, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("MAG_CONFIG", path)
+	t.Setenv("MAG_CONFIG_PATH", path)
+	t.Setenv("MAG_CONFIG_BSF", "")
 	root := filepath.Join(dir, "state")
 	t.Setenv("MAG_HOME", root)
 	return func(args ...string) ([]byte, error) {

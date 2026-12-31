@@ -9,6 +9,7 @@ MAG supports Linux on amd64 and arm64. Build with Go 1.27.5 and install the offi
 ```sh
 go install ./cmd/mag
 cp config.example.yaml config.yaml
+export MAG_CONFIG_PATH="$PWD/config.yaml"
 mag validate
 mag auth main --device
 mag users create --name operator --groups-only default
@@ -19,7 +20,9 @@ mag run
 
 Store the generated key secret for the Codex provider and use the explicit `/default/v1` URL shown in [Connect Codex](#connect-codex).
 
-The example listens on `0.0.0.0` for container use. Change `server.host` to `127.0.0.1` for a native installation unless network access is intended. MAG selects the configuration from `--config PATH`, then `MAG_CONFIG`, then `./config.yaml`. `validate` checks the file offline without opening the credential store.
+The example listens on `0.0.0.0` for container use. Change `server.host` to `127.0.0.1` for a native installation unless network access is intended. Set `MAG_CONFIG_PATH` to a YAML file path or set `MAG_CONFIG_BSF` to the YAML contents encoded as standard Base64. A nonempty `MAG_CONFIG_BSF` and a set `MAG_CONFIG_PATH` cause an error. If `MAG_CONFIG_PATH` is unset and `MAG_CONFIG_BSF` is unset or empty, MAG reads `/config.yml`. `mag validate` checks either source offline without opening the credential store.
+
+Migrate from `MAG_CONFIG` or `--config PATH` by setting `MAG_CONFIG_PATH` to the same file path. Container deployments that mount `/config.yaml` can mount `/config.yml` instead or explicitly set `MAG_CONFIG_PATH=/config.yaml`.
 
 The configuration declares subscriptions and groups. Subscription names can contain letters, digits, underscores and hyphens, beginning with an alphanumeric character and limited to 64 characters. Group names use lowercase letters, digits and interior hyphens, up to 64 characters. Each group has unique subscription references and the `round-robin` strategy. The subscription provider is `chatgpt`. Self-hosted servers are declared in `upstreams`.
 
@@ -250,7 +253,7 @@ An explicit model entry makes the default available at startup while the gateway
 
 ## Docker Compose
 
-Copy `compose.yml` and `config.example.yaml` into a private deployment directory, renaming the latter to `config.yaml`. Prepare an owner-only writable state directory. The image runs as UID and GID 65532 with a read-only root filesystem. Compose mounts the configuration read-only, stores credentials under `/data` and publishes `127.0.0.1:8080` on the host. A published release can be pinned with an image tag. For a local image, run `task docker:build` and set `image: mag:local` in the deployment copy.
+Copy `compose.yml` and `config.example.yaml` into a private deployment directory, renaming the latter to `config.yaml`. Unset any native `MAG_CONFIG_PATH` before using the default Compose mount. Prepare an owner-only writable state directory. The image runs as UID and GID 65532 with a read-only root filesystem. Compose mounts the configuration read-only at `/config.yml`, stores credentials under `/data` and publishes `127.0.0.1:8080` on the host. A published release can be pinned with an image tag. For a local image, run `task docker:build` and set `image: mag:local` in the deployment copy.
 
 ```sh
 sudo install -d -m 0700 -o 65532 -g 65532 ./data
@@ -265,6 +268,10 @@ docker compose run --rm -T mag keys create --name "Codex" --user operator
 docker compose up -d
 docker compose logs -f
 ```
+
+Open Bash in the running container with `docker compose exec mag bash` or `docker exec -it <container> bash`.
+
+For an environment-only deployment, remove the config bind mount from your Compose file, leave `MAG_CONFIG_PATH` unset, and export `MAG_CONFIG_BSF` before running Compose. For example, encode a local file with `export MAG_CONFIG_BSF="$(base64 < config.yaml | tr -d '\n')"`.
 
 The temporary import contains credentials. Protect it and remove it after import. For device or browser login, use MAG and the official Codex CLI on the host with `MAG_HOME` pointing at the same database directory, then give the container user ownership.
 

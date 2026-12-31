@@ -56,10 +56,12 @@ groups:
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("MAG_CONFIG_PATH", path)
+	t.Setenv("MAG_CONFIG_BSF", "")
 	for _, available := range []bool{true, false} {
 		present.Store(available)
 		var output bytes.Buffer
-		if err := cli.Run(t.Context(), []string{"--config", path, "status", "inference", "--json"}, &output, &output); err != nil {
+		if err := cli.Run(t.Context(), []string{"status", "inference", "--json"}, &output, &output); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(output.String(), token) || strings.Contains(output.String(), "unconfigured-model") {
@@ -140,10 +142,12 @@ groups:
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("MAG_CONFIG_PATH", path)
+	t.Setenv("MAG_CONFIG_BSF", "")
 	for _, available := range []bool{true, false} {
 		missing.Store(!available)
 		var output bytes.Buffer
-		if err := cli.Run(t.Context(), []string{"--config", path, "status", "inference", "--json"}, &output, &output); err != nil {
+		if err := cli.Run(t.Context(), []string{"status", "inference", "--json"}, &output, &output); err != nil {
 			t.Fatal(err)
 		}
 		var status struct {

@@ -10,7 +10,7 @@ import (
 	"github.com/d1ys3nk0/mag/internal/clientkey"
 )
 
-func keys(ctx context.Context, configPath string, args []string, out io.Writer) error {
+func keys(ctx context.Context, args []string, out io.Writer) error {
 	invalid := errors.New("invalid arguments for keys, see mag keys --help")
 	if len(args) == 0 {
 		return invalid
@@ -61,7 +61,7 @@ func keys(ctx context.Context, configPath string, args []string, out io.Writer) 
 		}
 		return json.NewEncoder(out).Encode(keys)
 	case "info":
-		return identityInfo(ctx, configPath, registry, args, false, out)
+		return identityInfo(ctx, registry, args, false, out)
 	case "update":
 		if len(args) == 0 || args[0] == "" {
 			return invalid

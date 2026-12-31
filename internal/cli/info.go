@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -35,7 +34,7 @@ type identityReport struct {
 	Usage            UsageReport                 `json:"usage"`
 }
 
-func identityInfo(ctx context.Context, configPath string, registry clientkey.Registry, args []string, isUser bool, out io.Writer) error {
+func identityInfo(ctx context.Context, registry clientkey.Registry, args []string, isUser bool, out io.Writer) error {
 	if len(args) == 0 || args[0] == "" {
 		return errors.New("info requires a username or key ID")
 	}
@@ -60,7 +59,7 @@ func identityInfo(ctx context.Context, configPath string, registry clientkey.Reg
 	if err != nil {
 		return err
 	}
-	usage, err := inspectUsage(ctx, configPath, user.ID, key.ID, key.BudgetID(), *period)
+	usage, err := inspectUsage(ctx, user.ID, key.ID, key.BudgetID(), *period)
 	if err != nil {
 		return err
 	}
@@ -87,11 +86,12 @@ func identityInfo(ctx context.Context, configPath string, registry clientkey.Reg
 		result.Key = &inspectedKey{Key: key, Status: key.Status(now), UserID: user.ID, LastActive: usage.LastActive}
 		p := key.EffectivePermissions()
 		result.Effective = &p
-		cfg, err := config.Load(configPath)
-		if err == nil {
-			result.EffectiveByGroup = effectiveGroups(p, cfg)
-		} else if configPath != "./config.yaml" || os.Getenv("MAG_CONFIG") != "" || !errors.Is(err, os.ErrNotExist) {
+		cfg, err := config.LoadEnvironment(true)
+		if err != nil {
 			return err
+		}
+		if cfg != nil {
+			result.EffectiveByGroup = effectiveGroups(p, cfg)
 		}
 	}
 	if *asJSON {

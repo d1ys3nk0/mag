@@ -21,7 +21,7 @@ func identityRegistry() (clientkey.Registry, error) {
 	return clientkey.Open(root), nil
 }
 
-func users(ctx context.Context, configPath string, args []string, out io.Writer) error {
+func users(ctx context.Context, args []string, out io.Writer) error {
 	invalid := errors.New("invalid arguments for users, see mag users --help")
 	if len(args) == 0 {
 		return invalid
@@ -47,7 +47,7 @@ func users(ctx context.Context, configPath string, args []string, out io.Writer)
 		}
 		return registry.DeleteUser(args[0])
 	case "info":
-		return identityInfo(ctx, configPath, registry, args, true, out)
+		return identityInfo(ctx, registry, args, true, out)
 	case "create", "update":
 		target := ""
 		if command == "update" {

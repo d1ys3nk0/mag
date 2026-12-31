@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,13 +22,14 @@ import (
 
 type UsageReport = accounting.Report
 
-func usageStore(ctx context.Context, configPath string) (*accounting.Store, *state.Store, string, error) {
-	cfg, err := config.Load(configPath)
-	usageCfg := config.DefaultUsageConfig()
-	if err == nil {
-		usageCfg = cfg.Usage
-	} else if configPath != "./config.yaml" || os.Getenv("MAG_CONFIG") != "" || !errors.Is(err, os.ErrNotExist) {
+func usageStore(ctx context.Context) (*accounting.Store, *state.Store, string, error) {
+	cfg, err := config.LoadEnvironment(true)
+	if err != nil {
 		return nil, nil, "", err
+	}
+	usageCfg := config.DefaultUsageConfig()
+	if cfg != nil {
+		usageCfg = cfg.Usage
 	}
 	root, err := subscription.StateRoot()
 	if err != nil {
@@ -47,7 +47,7 @@ func usageStore(ctx context.Context, configPath string) (*accounting.Store, *sta
 	return store, db, root, nil
 }
 
-func limits(ctx context.Context, configPath string, args []string, out io.Writer) error {
+func limits(ctx context.Context, args []string, out io.Writer) error {
 	invalid := errors.New("invalid arguments for limits, see mag limits --help")
 	if len(args) == 0 {
 		return invalid
@@ -83,7 +83,7 @@ func limits(ctx context.Context, configPath string, args []string, out io.Writer
 		return invalid
 	}
 
-	store, db, root, err := usageStore(ctx, configPath)
+	store, db, root, err := usageStore(ctx)
 	if err != nil {
 		return err
 	}
@@ -141,14 +141,14 @@ func limits(ctx context.Context, configPath string, args []string, out io.Writer
 	return w.Flush()
 }
 
-func inspectUsage(ctx context.Context, configPath, userID, keyID, budgetID, period string) (UsageReport, error) {
+func inspectUsage(ctx context.Context, userID, keyID, budgetID, period string) (UsageReport, error) {
 	if period == "" {
 		period = "monthly"
 	}
 	if !accounting.ValidPeriod(period) {
 		return UsageReport{}, fmt.Errorf("invalid --period %q", period)
 	}
-	store, db, root, err := usageStore(ctx, configPath)
+	store, db, root, err := usageStore(ctx)
 	if err != nil {
 		return UsageReport{}, err
 	}
