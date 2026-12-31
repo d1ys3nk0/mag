@@ -303,7 +303,8 @@ groups:
 	if err := os.WriteFile(r.config, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	r.env = append(r.env, "MAG_CONFIG_PATH="+r.config, "MAG_CONFIG_BSF=")
+	// Released binaries still use MAG_CONFIG during mixed-version and rollback tests.
+	r.env = append(r.env, "MAG_CONFIG="+r.config, "MAG_CONFIG_PATH="+r.config, "MAG_CONFIG_BSF=")
 	return r
 }
 
