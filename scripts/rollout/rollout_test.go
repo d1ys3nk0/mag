@@ -310,8 +310,6 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	dsn = isolatedDatabase(t, dsn)
 	upstream := startOrigin(t)
 	old := newReplica(t, previous, dsn, upstream)
-	next := newReplica(t, candidate, dsn, upstream)
-	rollback := newReplica(t, previous, dsn, upstream)
 
 	for _, name := range []string{"main", "second"} {
 		old.importCredential(t, name, upstream.token)
@@ -409,6 +407,8 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 		t.Fatal("ordinary request did not reach the upstream before drain")
 	}
 
+	// Allocate the ports while the old replica is listening and just before startup.
+	next := newReplica(t, candidate, dsn, upstream)
 	if next.status(probe) == http.StatusOK {
 		t.Fatal("candidate is ready before startup")
 	}
@@ -458,6 +458,7 @@ func TestPostgresRollingUpdateAndRollback(t *testing.T) {
 	}
 	next.importCredential(t, "main", upstream.candidateToken)
 
+	rollback := newReplica(t, previous, dsn, upstream)
 	rollback.start(t)
 	rollback.waitStatus(t, probe, http.StatusOK)
 	balancer.routeTo(next, rollback)
@@ -505,7 +506,6 @@ func TestPostgresCoordinatedLegacyMigration(t *testing.T) {
 	dsn = isolatedDatabase(t, dsn)
 	upstream := startOrigin(t)
 	old := newReplica(t, legacy, dsn, upstream)
-	next := newReplica(t, candidate, dsn, upstream)
 	for _, name := range []string{"main", "second"} {
 		old.importCredential(t, name, upstream.token)
 	}
@@ -526,6 +526,7 @@ func TestPostgresCoordinatedLegacyMigration(t *testing.T) {
 	}
 	expectExit(t, old)
 
+	next := newReplica(t, candidate, dsn, upstream)
 	next.start(t)
 	next.waitStatus(t, probe, http.StatusOK)
 	client.base = "http://" + next.addr
