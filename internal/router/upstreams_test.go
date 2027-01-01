@@ -30,6 +30,64 @@ func (s *chatServer) Target(_, path string) (*url.URL, int) {
 	return u, 0
 }
 
+func TestCodexCatalogResponsesLiteByGroup(t *testing.T) {
+	const version = "0.180.0"
+	const modelFields = `"slug":"gpt-6.2-sol","context_window":272000,"extra":{"value":9007199254740993}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("client_version") != version || r.Header.Get("Authorization") != "Bearer token" {
+			t.Error("catalog request lost version or upstream authorization")
+		}
+		io.WriteString(w, `{"models":[{`+modelFields+`,"use_responses_lite":true},{"slug":"gpt-6-luna","use_responses_lite":true}],"extra":"preserve"}`)
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`subscriptions:
+  a: {provider: chatgpt}
+groups:
+  user:
+    subscriptions: [a]
+    strategy: round-robin
+    disable_responses_lite_for: [gpt-6.2-sol]
+  native:
+    subscriptions: [a]
+    strategy: round-robin
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := &subscription.Registry{Root: t.TempDir(), Subscriptions: map[string]*subscription.Subscription{
+		"a": {Client: &chatServer{fake{"a"}, upstream.URL}},
+	}}
+	h := proxy.NewRouter(router.New(cfg, reg).Resolve, "client")
+	for _, tc := range []struct {
+		group, lite string
+	}{{"user", "false"}, {"native", "true"}} {
+		t.Run(tc.group, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/"+tc.group+"/v1/models?client_version="+version, nil)
+			req.Header.Set("Authorization", "Bearer client")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			var result struct {
+				Models []map[string]json.RawMessage
+				Extra  string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &result); w.Code != http.StatusOK || err != nil || len(result.Models) != 2 {
+				t.Fatalf("unexpected catalog: %d %s", w.Code, w.Body)
+			}
+			sol, luna := result.Models[0], result.Models[1]
+			if string(sol["slug"]) != `"gpt-6.2-sol"` || string(sol["use_responses_lite"]) != tc.lite ||
+				string(sol["context_window"]) != "272000" || string(sol["extra"]) != `{"value":9007199254740993}` ||
+				string(luna["slug"]) != `"gpt-6-luna"` || string(luna["use_responses_lite"]) != "true" || result.Extra != "preserve" {
+				t.Fatalf("unexpected catalog metadata: %s", w.Body)
+			}
+		})
+	}
+}
+
 func TestMixedRouting(t *testing.T) {
 	calls := make(chan string, 16)
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +111,7 @@ func TestMixedRouting(t *testing.T) {
 			if r.URL.Query().Get("client_version") != "test" {
 				t.Error("missing client version")
 			}
-			io.WriteString(w, `{"models":[{"slug":"gpt","description":"preserve"},{"slug":"gpt"},{"slug":"hidden"}]}`)
+			io.WriteString(w, `{"models":[{"slug":"gpt","description":"preserve","use_responses_lite":true},{"slug":"gpt"},{"slug":"hidden"}]}`)
 			return
 		}
 		calls <- r.Header.Get("ChatGPT-Account-ID")
@@ -78,6 +136,7 @@ groups:
     upstreams: [gpu]
     strategy: round-robin
     models: {only: [gpt,other-gpt,local]}
+    disable_responses_lite_for: [gpt]
   solo: {upstreams: [gpu], strategy: round-robin}
 `, local.URL)
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
@@ -113,7 +172,10 @@ groups:
 	catalog := func(path, want string) {
 		t.Helper()
 		var result struct {
-			Models []struct{ Slug, Description string }
+			Models []struct {
+				Slug, Description string
+				UseResponsesLite  *bool `json:"use_responses_lite"`
+			}
 		}
 		body := send("GET", path, "", 200)
 		if json.Unmarshal([]byte(body), &result) != nil {
@@ -122,8 +184,8 @@ groups:
 		var ids []string
 		for _, m := range result.Models {
 			ids = append(ids, m.Slug)
-			if m.Slug == "gpt" && m.Description != "preserve" {
-				t.Fatal("lost GPT metadata")
+			if m.Slug == "gpt" && (m.Description != "preserve" || m.UseResponsesLite == nil || *m.UseResponsesLite) {
+				t.Fatalf("unexpected GPT metadata: %s", body)
 			}
 		}
 		if strings.Join(ids, ",") != want {

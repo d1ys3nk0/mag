@@ -70,6 +70,8 @@ Set the client base URL to `http://127.0.0.1:8080/<group>/v1` and use the group'
 
 Codex requests receive the native model catalog. OpenCode and other OpenAI-compatible clients receive the OpenAI model list. Use `type=all` to discover service models. The filter controls discovery. An authorized client can call an embedding or transcription model directly by ID.
 
+If a group cannot serve Responses Lite for a subscription model, add the exact model slug to the group's `disable_responses_lite_for` list, for example `disable_responses_lite_for: [gpt-6.2-sol]`. MAG advertises `use_responses_lite: false` for those entries in that group's Codex catalog. Other entries retain the upstream metadata.
+
 MAG forwards native Codex Responses requests and adapts generic HTTP Responses requests for ChatGPT, including aggregating the provider's stream for non-streaming callers. The optional `responses_http_compat: true` still forces HTTP adaptation for a ChatGPT-only group and disables WebSocket upgrades there. Chat Completions requests for ChatGPT are translated to Responses. The adapter supports one choice, text, user image URLs, function tools and tool results, streaming, usage and output-token limits. Supported fields depend on the upstream. Clients send conversation history with each Chat Completions request.
 
 

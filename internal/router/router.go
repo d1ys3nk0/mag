@@ -91,12 +91,13 @@ func (r *Router) Resolve(method, path string) (proxy.Route, int) {
 		return proxy.Route{}, code
 	}
 	route := proxy.Route{
-		GroupAPI:            true,
-		ResponsesHTTPCompat: g.UsesResponsesHTTPCompat(),
-		Path:                normalized,
-		Target:              target,
-		DeferredWebSocket:   len(g.Subscriptions) > 1,
-		BindWebSocketFrames: len(g.Subscriptions) == 1,
+		GroupAPI:                true,
+		ResponsesHTTPCompat:     g.UsesResponsesHTTPCompat(),
+		DisableResponsesLiteFor: g.DisableResponsesLiteFor,
+		Path:                    normalized,
+		Target:                  target,
+		DeferredWebSocket:       len(g.Subscriptions) > 1,
+		BindWebSocketFrames:     len(g.Subscriptions) == 1,
 		Select: func(ctx context.Context, h http.Header) (proxy.Source, int) {
 			return r.selectSource(ctx, group, g, normalized, h)
 		},

@@ -54,12 +54,13 @@ type Route struct {
 	DeferredWebSocket bool
 
 	// BindWebSocketFrames preserves upstream negotiation before binding a fixed subscription.
-	BindWebSocketFrames bool
-	ResponsesHTTPCompat bool
-	Path                string
-	Target              *url.URL
-	Models              interface{ Allows(string) bool }
-	Select              func(context.Context, http.Header) (Source, int)
+	BindWebSocketFrames     bool
+	ResponsesHTTPCompat     bool
+	DisableResponsesLiteFor []string
+	Path                    string
+	Target                  *url.URL
+	Models                  interface{ Allows(string) bool }
+	Select                  func(context.Context, http.Header) (Source, int)
 }
 type Resolve func(method, path string) (Route, int)
 
@@ -379,9 +380,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && route.Path == "/v1/models" && response.StatusCode == http.StatusOK {
 				var err error
 				if route.GroupAPI {
-					err = formatCatalog(response, r, route.Models)
+					err = formatCatalog(response, r, route)
 				} else if route.Models != nil {
-					err = filterCatalog(response, route.Models)
+					err = filterCatalog(response, route.Models, nil)
 				}
 				if err != nil {
 					return err

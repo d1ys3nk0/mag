@@ -97,7 +97,7 @@ func (h *handler) subscriptionCatalog(r *http.Request, route Route) []json.RawMe
 	if policy == nil {
 		policy = allowAllModels{}
 	}
-	if resp.StatusCode != http.StatusOK || filterCatalog(resp, policy) != nil {
+	if resp.StatusCode != http.StatusOK || filterCatalog(resp, policy, route.DisableResponsesLiteFor) != nil {
 		return nil
 	}
 	var result struct {

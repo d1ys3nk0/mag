@@ -49,13 +49,14 @@ type Subscription struct {
 	Provider string `yaml:"provider" json:"provider"`
 }
 type Group struct {
-	Services            map[string]Service  `yaml:"services,omitempty" json:"services,omitempty"`
-	Quota               Quota               `yaml:"quota" json:"quota,omitempty"`
-	ResponsesHTTPCompat *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
-	Subscriptions       []string            `yaml:"subscriptions" json:"subscriptions"`
-	Upstreams           []string            `yaml:"upstreams" json:"upstreams,omitempty"`
-	Strategy            string              `yaml:"strategy" json:"strategy"`
-	Models              *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
+	Services                map[string]Service  `yaml:"services,omitempty" json:"services,omitempty"`
+	Quota                   Quota               `yaml:"quota" json:"quota,omitempty"`
+	DisableResponsesLiteFor []string            `yaml:"disable_responses_lite_for,omitempty" json:"disable_responses_lite_for,omitempty"`
+	ResponsesHTTPCompat     *bool               `yaml:"responses_http_compat,omitempty" json:"responses_http_compat,omitempty"`
+	Subscriptions           []string            `yaml:"subscriptions" json:"subscriptions"`
+	Upstreams               []string            `yaml:"upstreams" json:"upstreams,omitempty"`
+	Strategy                string              `yaml:"strategy" json:"strategy"`
+	Models                  *policy.ModelPolicy `yaml:"models" json:"models,omitempty"`
 }
 
 func (g Group) UsesResponsesHTTPCompat() bool {

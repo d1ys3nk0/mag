@@ -8,13 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/d1ys3nk0/mag/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
 
-func filterCatalog(resp *http.Response, policy modelPolicy) error {
+func filterCatalog(resp *http.Response, policy modelPolicy, disableLiteFor []string) error {
 	defer resp.Body.Close()
 	var reader io.Reader = io.LimitReader(resp.Body, maxPayload+1)
 	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
@@ -90,9 +91,21 @@ func filterCatalog(resp *http.Response, policy modelPolicy) error {
 		if !ok || name == "" {
 			return errors.New("invalid catalog model")
 		}
-		if policy.Allows(name) {
-			kept = append(kept, entry)
+		if !policy.Allows(name) {
+			continue
 		}
+		if models && slices.Contains(disableLiteFor, name) {
+			var metadata map[string]json.RawMessage
+			if err := json.Unmarshal(entry, &metadata); err != nil {
+				return err
+			}
+			metadata["use_responses_lite"] = json.RawMessage("false")
+			entry, err = json.Marshal(metadata)
+			if err != nil {
+				return err
+			}
+		}
+		kept = append(kept, entry)
 	}
 	fields[key], err = json.Marshal(kept)
 	if err != nil {
@@ -133,11 +146,12 @@ func isCodexRequest(r *http.Request) bool {
 }
 
 // formatCatalog filters the upstream catalog and adapts its shape for the caller.
-func formatCatalog(resp *http.Response, r *http.Request, policy modelPolicy) error {
+func formatCatalog(resp *http.Response, r *http.Request, route Route) error {
+	policy := route.Models
 	if policy == nil {
 		policy = allowAllModels{}
 	}
-	if err := filterCatalog(resp, policy); err != nil {
+	if err := filterCatalog(resp, policy, route.DisableResponsesLiteFor); err != nil {
 		return err
 	}
 	var result struct {

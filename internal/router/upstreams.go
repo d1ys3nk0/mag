@@ -25,7 +25,10 @@ func (r *Router) upstreamRoute(group string, g config.Group, method, path string
 	default:
 		return proxy.Route{}, http.StatusNotFound
 	}
-	route := proxy.Route{GroupAPI: true, Path: path, Models: g.Models, Local: make(map[string]proxy.Endpoint)}
+	route := proxy.Route{
+		GroupAPI: true, Path: path, Models: g.Models, Local: make(map[string]proxy.Endpoint),
+		DisableResponsesLiteFor: g.DisableResponsesLiteFor,
+	}
 	for _, name := range g.Upstreams {
 		up := r.cfg.Upstreams[name]
 		base, err := url.Parse(up.BaseURL)

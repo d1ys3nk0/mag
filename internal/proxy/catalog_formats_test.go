@@ -16,7 +16,7 @@ func TestCatalogFormatByClient(t *testing.T) {
 	for _, tc := range []struct{ query, want string }{{"", `"data"`}, {"?client_version=1", `"models"`}} {
 		resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"chat"}]}`))}
 		req := httptest.NewRequest("GET", "/v1/models"+tc.query, nil)
-		if err := formatCatalog(resp, req, nil); err != nil {
+		if err := formatCatalog(resp, req, Route{}); err != nil {
 			t.Fatal(err)
 		}
 		body, _ := io.ReadAll(resp.Body)
